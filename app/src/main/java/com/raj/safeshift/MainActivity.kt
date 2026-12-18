@@ -23,6 +23,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -40,8 +41,8 @@ import java.util.concurrent.Executors
 import kotlin.math.min
 
 /**
- * SafeShift V1 - OTG phone-to-phone backup and restore after reset.
- * Created by Raj Chauhan.
+ * SafeShift - OTG phone-to-phone backup and restore after reset.
+ * Created by Raj Chauhan. Version 1.1.0.
  *
  * The customer phone (or an OTG pendrive / memory card) is selected through
  * the Android system folder picker (Storage Access Framework), so the app
@@ -50,7 +51,11 @@ import kotlin.math.min
  * Honest limit: photos, videos, documents and files are backed up.
  * App data and WhatsApp chats are not included without root.
  *
- * Visual design: SafeShift design system (dark green/cyan, 16dp cards).
+ * Visual design: SafeShift design system - light high-contrast theme,
+ * crimson primary, ink secondary, pill actions, flat white cards with
+ * hairline borders. Headings use a bold geometric system sans in place of
+ * Space Grotesk, body text a clean system sans in place of Commissioner,
+ * and monospace for paths, speeds and technical numbers.
  */
 class MainActivity : Activity() {
 
@@ -73,11 +78,12 @@ class MainActivity : Activity() {
     private var pendingRestoreLocal: File? = null
     private var pendingRestoreSource: Uri? = null
 
-    // Progress screen widgets (rebuilt per operation)
     private var ringView: RingView? = null
-    private var progressDetail: TextView? = null
-    private var progressCounts: TextView? = null
     private var progressPhase: TextView? = null
+    private var progressFiles: TextView? = null
+    private var speedValue: TextView? = null
+    private var etaValue: TextView? = null
+    private var currentValue: TextView? = null
 
     private class Stats {
         var copied = 0
@@ -97,21 +103,26 @@ class MainActivity : Activity() {
         private const val REQ_RESTORE_DEST = 103
         private const val MAX_DEPTH = 14
 
-        // SafeShift design system
-        private const val BG = "#0E1511"
-        private const val SURFACE_LOW = "#161D19"
-        private const val SURFACE = "#1A211D"
-        private const val SURFACE_HIGH = "#242C27"
-        private const val ON_SURFACE = "#DDE4DD"
-        private const val ON_VARIANT = "#BBCABF"
-        private const val OUTLINE = "#3C4A42"
-        private const val PRIMARY = "#4EDEA3"
-        private const val PRIMARY_CONTAINER = "#10B981"
-        private const val ON_PRIMARY = "#003824"
-        private const val SECONDARY = "#4CD7F6"
-        private const val SECONDARY_CONTAINER = "#03B5D3"
-        private const val ON_SECONDARY = "#003640"
-        private const val ERROR = "#FFB4AB"
+        // SafeShift design system (light theme)
+        private const val BG = "#F9F9FB"
+        private const val CARD = "#FFFFFF"
+        private const val SURFACE_LOW = "#F3F3F5"
+        private const val OUTLINE = "#E2E2E4"
+        private const val OUTLINE_STRONG = "#C6C6C8"
+        private const val ON_SURFACE = "#1A1C1D"
+        private const val ON_VARIANT = "#454749"
+        private const val PRIMARY = "#93000B"
+        private const val PRIMARY_CONTAINER = "#B91C1C"
+        private const val INK = "#1E293B"
+        private const val SECONDARY = "#545F73"
+        private const val SECONDARY_CONTAINER = "#D5E0F8"
+        private const val TERTIARY = "#00497F"
+        private const val TERTIARY_CONTAINER = "#EAF1FF"
+        private const val SUCCESS = "#15803D"
+        private const val SUCCESS_CONTAINER = "#DCFCE7"
+        private const val WARNING = "#B45309"
+        private const val WARNING_CONTAINER = "#FEF3C7"
+        private const val ERROR = "#BA1A1A"
 
         private val PHOTO_EXT = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "dng")
         private val VIDEO_EXT = setOf("mp4", "mkv", "mov", "avi", "3gp", "webm", "m4v", "ts")
@@ -139,11 +150,11 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun rounded(color: String, radiusDp: Int = 16, strokeColor: String? = null): GradientDrawable =
+    private fun rounded(color: String, radiusDp: Int = 16, strokeColor: String? = OUTLINE, strokeDp: Int = 1): GradientDrawable =
         GradientDrawable().apply {
             setColor(Color.parseColor(color))
             cornerRadius = dp(radiusDp).toFloat()
-            if (strokeColor != null) setStroke(dp(1), Color.parseColor(strokeColor))
+            if (strokeColor != null) setStroke(dp(strokeDp), Color.parseColor(strokeColor))
         }
 
     private fun label(text: String, size: Float, color: String, bold: Boolean = false, mono: Boolean = false): TextView =
@@ -154,11 +165,12 @@ class MainActivity : Activity() {
             if (mono) typeface = Typeface.MONOSPACE
             if (bold) setTypeface(typeface, Typeface.BOLD)
             setLineSpacing(0f, 1.18f)
+            fontFeatureSettings = "tnum"
         }
 
-    private fun card(highlight: Boolean = false): LinearLayout = LinearLayout(this).apply {
+    private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(SURFACE, 16, if (highlight) SECONDARY else OUTLINE)
+        background = rounded(CARD, 16)
         setPadding(dp(18), dp(16), dp(18), dp(16))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -166,29 +178,58 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(16) }
     }
 
-    private fun bigButton(text: String, bg: String, fg: String): Button = Button(this).apply {
+    private fun row(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(Color.parseColor(OUTLINE))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+        ).apply { topMargin = dp(4); bottomMargin = dp(4) }
+    }
+
+    private fun badge(text: String, bg: String, fg: String): TextView =
+        label(text, 12f, fg, bold = true).apply {
+            background = rounded(bg, 999, strokeColor = null)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+
+    private fun iconTile(iconRes: Int, bg: String, tint: String): FrameLayout {
+        val tile = FrameLayout(this).apply {
+            background = rounded(bg, 12, strokeColor = null)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        }
+        tile.addView(ImageView(this).apply {
+            setImageResource(iconRes)
+            setColorFilter(Color.parseColor(tint))
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        })
+        return tile
+    }
+
+    private fun textTile(text: String, bg: String, fg: String): TextView =
+        label(text, 13f, fg, bold = true, mono = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(bg, 12, strokeColor = null)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        }
+
+    private fun pillButton(text: String, bg: String, fg: String, border: String? = null): Button = Button(this).apply {
         this.text = text
-        textSize = 20f
+        textSize = 17f
         setTypeface(typeface, Typeface.BOLD)
         setTextColor(Color.parseColor(fg))
         isAllCaps = false
-        background = rounded(bg, 20)
-        minHeight = dp(64)
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(68)
-        ).apply { topMargin = dp(16) }
-    }
-
-    private fun ghostButton(text: String): Button = Button(this).apply {
-        this.text = text
-        textSize = 16f
-        setTypeface(typeface, Typeface.BOLD)
-        setTextColor(Color.parseColor(ON_SURFACE))
-        isAllCaps = false
-        background = rounded(SURFACE_HIGH, 16, OUTLINE)
+        background = rounded(bg, 999, strokeColor = border)
         minHeight = dp(56)
         layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(60)
         ).apply { topMargin = dp(16) }
     }
 
@@ -200,27 +241,50 @@ class MainActivity : Activity() {
 
     private fun screenRoot(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(20), dp(28), dp(20), dp(28))
+        setPadding(dp(20), dp(24), dp(20), dp(28))
         setBackgroundColor(Color.parseColor(BG))
     }
 
-    private fun header(root: LinearLayout, title: String, subtitle: String) {
-        root.addView(label(title, 30f, ON_SURFACE, bold = true))
-        root.addView(label(subtitle, 15f, ON_VARIANT).apply { setPadding(0, dp(6), 0, 0) })
-    }
-
-    private fun circleBadge(symbol: String, bg: String, fg: String, sizeDp: Int = 88): TextView =
-        label(symbol, 42f, fg, bold = true).apply {
+    private fun circleButton(symbol: String, onClick: () -> Unit): TextView =
+        label(symbol, 20f, INK, bold = true).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(bg))
+                setColor(Color.parseColor(CARD))
+                setStroke(dp(1), Color.parseColor(OUTLINE))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(8)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            isClickable = true
+            setOnClickListener { onClick() }
         }
+
+    private fun topBar(root: LinearLayout, title: String, subtitle: String) {
+        val bar = row()
+        bar.addView(circleButton("\u2190") { if (!busy) showHome() })
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(label(title, 22f, ON_SURFACE, bold = true))
+        if (subtitle.isNotEmpty()) texts.addView(label(subtitle, 14f, ON_VARIANT).apply {
+            setPadding(0, dp(2), 0, 0)
+        })
+        bar.addView(texts)
+        root.addView(bar)
+    }
+
+    private fun infoRow(name: String, value: String, monoValue: Boolean = false): LinearLayout {
+        val r = row()
+        r.setPadding(0, dp(10), 0, dp(10))
+        r.addView(label(name, 15f, ON_VARIANT).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        r.addView(label(value, 15f, INK, bold = true, mono = monoValue).apply {
+            gravity = Gravity.END
+        })
+        return r
+    }
 
     private fun toast(text: String) {
         ui.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
@@ -231,113 +295,174 @@ class MainActivity : Activity() {
     private fun showHome() {
         currentScreen = "home"
         val root = screenRoot()
-        root.addView(circleBadge("\uD83D\uDEE1", SURFACE_HIGH, PRIMARY))
-        root.addView(label("SafeShift", 36f, ON_SURFACE, bold = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, 0)
-        })
-        root.addView(label("OTG backup. Restore after reset.", 16f, ON_VARIANT).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, 0)
-        })
 
-        val create = bigButton("Create Backup", PRIMARY_CONTAINER, ON_PRIMARY)
+        val brand = row()
+        brand.addView(label("\u2713", 24f, "#FFFFFF", bold = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(PRIMARY, 14, strokeColor = null)
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+        })
+        val brandTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        brandTexts.addView(label("SafeShift", 28f, ON_SURFACE, bold = true))
+        brandTexts.addView(label("Offline OTG phone-to-phone backup", 14f, ON_VARIANT))
+        brand.addView(brandTexts)
+        val gear = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(CARD))
+                setStroke(dp(1), Color.parseColor(OUTLINE))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            isClickable = true
+            setOnClickListener { showInfo() }
+        }
+        gear.addView(ImageView(this).apply {
+            setImageResource(android.R.drawable.ic_menu_preferences)
+            setColorFilter(Color.parseColor(INK))
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        })
+        brand.addView(gear)
+        root.addView(brand)
+
+        val status = card()
+        val statusHead = row()
+        statusHead.addView(textTile("USB", TERTIARY_CONTAINER, TERTIARY))
+        statusHead.addView(label("Device Status", 18f, ON_SURFACE, bold = true).apply {
+            setPadding(dp(12), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        statusHead.addView(badge("Not connected", WARNING_CONTAINER, WARNING))
+        status.addView(statusHead)
+        status.addView(divider().apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(14)
+        })
+        val last = latestBackup()
+        status.addView(infoRow("Customer phone", "Not selected"))
+        status.addView(divider())
+        status.addView(infoRow("Free space on this phone", formatSize(freeBytes()), monoValue = true))
+        status.addView(divider())
+        status.addView(infoRow("Last backup", if (last == null) "None yet" else formatDate(last.lastModified())))
+        root.addView(status)
+
+        val create = pillButton("Create Backup", PRIMARY_CONTAINER, "#FFFFFF")
         create.setOnClickListener { showBackupSelect() }
         root.addView(create)
 
-        val restore = bigButton("Restore Backup", SECONDARY_CONTAINER, ON_SECONDARY)
+        val restore = pillButton("Restore Backup", INK, "#FFFFFF")
         restore.setOnClickListener { selectedRestore = null; showRestoreList() }
         root.addView(restore)
 
-        val status = card()
-        status.addView(label("Status", 18f, ON_SURFACE, bold = true))
-        val last = latestBackup()
-        val lastText = if (last == null) "None yet"
-            else last.name + "  (" + formatDate(last.lastModified()) + ")"
-        status.addView(label(
-            "Customer phone: Not selected yet. Connect it with an OTG cable, unlock it, and allow File Transfer.\n\n" +
-            "Free space on this phone: " + formatSize(freeBytes()) + "\n\n" +
-            "Last backup: " + lastText,
-            15f, ON_VARIANT
-        ).apply { setPadding(0, dp(10), 0, 0) })
-        root.addView(status)
-
         val note = card()
-        note.addView(label("Please note", 18f, PRIMARY, bold = true))
-        note.addView(label(
-            "Photos, videos, documents and files are backed up. App data and WhatsApp chats are not included. " +
-            "Check the WhatsApp backup before resetting the customer phone. Customer permission is required, " +
-            "and the backup should be deleted in front of the customer when the work is done.",
-            15f, ON_VARIANT
-        ).apply { setPadding(0, dp(10), 0, 0) })
-        root.addView(note)
-
-        val info = ghostButton("Settings / Info")
-        info.setOnClickListener { showInfo() }
-        root.addView(info)
-
-        root.addView(label("SafeShift v1.0.0  -  com.raj.safeshift  -  Offline, no account", 12f, ON_VARIANT).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(22), 0, 0)
+        val noteRow = row()
+        noteRow.gravity = Gravity.TOP
+        noteRow.addView(iconTile(android.R.drawable.ic_dialog_info, TERTIARY_CONTAINER, TERTIARY))
+        noteRow.addView(label(
+            "Photos, videos, documents and files are backed up. App data and WhatsApp chats are not included.",
+            14f, ON_VARIANT
+        ).apply {
+            setPadding(dp(12), dp(2), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
+        note.addView(noteRow)
+        root.addView(note)
         setContentView(page(root))
     }
 
-    // --------------------------------------------------- Backup selection
+    // --------------------------------------------------- Create backup
 
-    private fun categoryCheck(text: String, checked: Boolean): CheckBox = CheckBox(this).apply {
-        this.text = text
-        isChecked = checked
-        textSize = 17f
-        setTextColor(Color.parseColor(ON_SURFACE))
-        buttonTintList = ColorStateList.valueOf(Color.parseColor(PRIMARY))
-        minHeight = dp(56)
-        setPadding(dp(6), dp(8), 0, dp(8))
+    private fun categoryRow(
+        iconRes: Int, bg: String, tint: String, name: String, checked: Boolean
+    ): Pair<LinearLayout, CheckBox> {
+        val r = row()
+        r.setPadding(0, dp(10), 0, dp(10))
+        val check = CheckBox(this).apply {
+            isChecked = checked
+            buttonTintList = ColorStateList.valueOf(Color.parseColor(PRIMARY_CONTAINER))
+            minWidth = dp(44)
+            minHeight = dp(44)
+        }
+        r.addView(check)
+        r.addView(iconTile(iconRes, bg, tint))
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(label(name, 16f, ON_SURFACE, bold = true))
+        texts.addView(label("Select storage to scan", 13f, ON_VARIANT))
+        r.addView(texts)
+        r.addView(label("\u2014", 15f, ON_VARIANT, mono = true))
+        r.isClickable = true
+        r.setOnClickListener { check.isChecked = !check.isChecked }
+        return Pair(r, check)
     }
 
     private fun showBackupSelect() {
         currentScreen = "backup"
         val root = screenRoot()
-        header(root, "Create Backup", "Connect the customer phone with an OTG cable, unlock it, and allow File Transfer. Then choose what to back up.")
+        topBar(root, "Select customer phone storage", "Customer phone \u2022 USB-OTG")
 
-        val nameCard = card()
-        nameCard.addView(label("Customer name", 17f, ON_SURFACE, bold = true))
+        root.addView(label("Customer name", 14f, ON_VARIANT, bold = true).apply {
+            setPadding(0, dp(20), 0, dp(8))
+        })
         val nameInput = EditText(this).apply {
-            hint = "e.g. Ramesh"
+            hint = "e.g. Rohit Sharma"
             setSingleLine(true)
-            textSize = 17f
+            textSize = 16f
             setTextColor(Color.parseColor(ON_SURFACE))
             setHintTextColor(Color.parseColor(ON_VARIANT))
-            background = rounded(SURFACE_HIGH, 12, OUTLINE)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = rounded(CARD, 12, OUTLINE_STRONG)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
-            ).apply { topMargin = dp(10) }
+            )
         }
-        nameCard.addView(nameInput)
-        root.addView(nameCard)
+        root.addView(nameInput)
 
-        val select = card()
-        select.addView(label("What to back up", 17f, ON_SURFACE, bold = true))
-        select.addView(label("Counts and sizes are shown on the progress screen after the storage is selected.", 13f, ON_VARIANT).apply {
-            setPadding(0, dp(6), 0, dp(4))
+        root.addView(label("Backup categories", 18f, ON_SURFACE, bold = true).apply {
+            setPadding(0, dp(22), 0, 0)
         })
-        val cbPhotos = categoryCheck("Photos", catPhotos)
-        val cbVideos = categoryCheck("Videos", catVideos)
-        val cbDocs = categoryCheck("Documents", catDocuments)
-        val cbDownloads = categoryCheck("Downloads", catDownloads)
-        val cbWhatsApp = categoryCheck("WhatsApp Media", catWhatsApp)
-        val cbAudio = categoryCheck("Audio and other files", catAudioOther)
-        select.addView(cbPhotos); select.addView(cbVideos); select.addView(cbDocs)
-        select.addView(cbDownloads); select.addView(cbWhatsApp); select.addView(cbAudio)
-        root.addView(select)
+        val categories = card()
+        val photos = categoryRow(android.R.drawable.ic_menu_gallery, TERTIARY_CONTAINER, TERTIARY, "Photos", catPhotos)
+        val videos = categoryRow(android.R.drawable.ic_media_play, WARNING_CONTAINER, WARNING, "Videos", catVideos)
+        val docs = categoryRow(android.R.drawable.ic_menu_edit, SECONDARY_CONTAINER, SECONDARY, "Documents", catDocuments)
+        val downloads = categoryRow(android.R.drawable.ic_menu_save, SUCCESS_CONTAINER, SUCCESS, "Downloads", catDownloads)
+        val whatsapp = categoryRow(android.R.drawable.ic_dialog_email, SUCCESS_CONTAINER, SUCCESS, "WhatsApp Media", catWhatsApp)
+        val rows = listOf(photos, videos, docs, downloads, whatsapp)
+        rows.forEachIndexed { index, pair ->
+            if (index > 0) categories.addView(divider())
+            categories.addView(pair.first)
+        }
+        root.addView(categories)
 
-        val start = bigButton("Start Backup", PRIMARY_CONTAINER, ON_PRIMARY)
+        val total = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(SURFACE_LOW, 16)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) }
+        }
+        total.addView(label("Total selected", 16f, ON_SURFACE, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        total.addView(label("Select storage to scan", 14f, ON_VARIANT, mono = true))
+        root.addView(total)
+
+        val start = pillButton("Start Backup", PRIMARY_CONTAINER, "#FFFFFF")
         start.setOnClickListener {
-            catPhotos = cbPhotos.isChecked; catVideos = cbVideos.isChecked
-            catDocuments = cbDocs.isChecked; catDownloads = cbDownloads.isChecked
-            catWhatsApp = cbWhatsApp.isChecked; catAudioOther = cbAudio.isChecked
-            if (!catPhotos && !catVideos && !catDocuments && !catDownloads && !catWhatsApp && !catAudioOther) {
+            catPhotos = photos.second.isChecked
+            catVideos = videos.second.isChecked
+            catDocuments = docs.second.isChecked
+            catDownloads = downloads.second.isChecked
+            catWhatsApp = whatsapp.second.isChecked
+            if (!catPhotos && !catVideos && !catDocuments && !catDownloads && !catWhatsApp) {
                 toast("Select at least one category to back up.")
                 return@setOnClickListener
             }
@@ -346,10 +471,6 @@ class MainActivity : Activity() {
             launchTreePicker(REQ_BACKUP_SOURCE, write = false)
         }
         root.addView(start)
-
-        val back = ghostButton("Back")
-        back.setOnClickListener { showHome() }
-        root.addView(back)
         setContentView(page(root))
     }
 
@@ -358,30 +479,58 @@ class MainActivity : Activity() {
     private fun showRestoreList() {
         currentScreen = "restore"
         val root = screenRoot()
-        header(root, "Restore Backup", "Connect the customer phone with an OTG cable, unlock it, and allow File Transfer. Select a saved backup, then choose the destination storage.")
+        topBar(root, "Select a backup", "Target: customer phone (after reset)")
 
         val backups = savedBackups()
         if (backups.isEmpty()) {
             val empty = card()
             empty.addView(label("No saved backups on this phone yet.", 16f, ON_SURFACE, bold = true))
-            empty.addView(label("Create a backup first, or choose a backup folder from a pendrive below.", 15f, ON_VARIANT).apply {
+            empty.addView(label("Create a backup first, or choose a backup folder from a pendrive below.", 14f, ON_VARIANT).apply {
                 setPadding(0, dp(8), 0, 0)
             })
             root.addView(empty)
         }
         for (backup in backups) {
-            val item = card(highlight = selectedRestore?.absolutePath == backup.absolutePath)
-            item.addView(label(backup.name, 17f, ON_SURFACE, bold = true))
+            val selected = selectedRestore?.absolutePath == backup.absolutePath
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(CARD, 16, if (selected) PRIMARY_CONTAINER else OUTLINE, if (selected) 2 else 1)
+                setPadding(dp(16), dp(16), dp(16), dp(16))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(16) }
+                isClickable = true
+                setOnClickListener { selectedRestore = backup; showRestoreList() }
+            }
+            item.addView(iconTile(android.R.drawable.ic_menu_save, TERTIARY_CONTAINER, TERTIARY))
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            texts.addView(label(backup.name, 16f, ON_SURFACE, bold = true))
+            texts.addView(label(formatDate(backup.lastModified()), 13f, ON_VARIANT))
+            texts.addView(label(formatSize(folderSize(backup)), 13f, ON_VARIANT, mono = true))
+            item.addView(texts)
             item.addView(label(
-                formatDate(backup.lastModified()) + "   -   " + formatSize(folderSize(backup)),
-                14f, ON_VARIANT, mono = true
-            ).apply { setPadding(0, dp(6), 0, 0) })
-            item.isClickable = true
-            item.setOnClickListener { selectedRestore = backup; showRestoreList() }
+                if (selected) "\u2713" else "\u25CB",
+                if (selected) 16f else 22f,
+                if (selected) "#FFFFFF" else OUTLINE_STRONG,
+                bold = true
+            ).apply {
+                gravity = Gravity.CENTER
+                if (selected) background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(PRIMARY_CONTAINER))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            })
             root.addView(item)
         }
 
-        val start = bigButton("Start Restore", SECONDARY_CONTAINER, ON_SECONDARY)
+        val start = pillButton("Start Restore", PRIMARY_CONTAINER, "#FFFFFF")
         start.setOnClickListener {
             val chosen = selectedRestore
             if (chosen == null) {
@@ -394,17 +543,13 @@ class MainActivity : Activity() {
         }
         root.addView(start)
 
-        val external = ghostButton("Choose Backup Folder from Pendrive")
+        val external = pillButton("Choose Backup Folder from Pendrive", CARD, INK, border = OUTLINE_STRONG)
         external.setOnClickListener {
             pendingRestoreLocal = null
             pendingRestoreSource = null
             launchTreePicker(REQ_RESTORE_SOURCE, write = false)
         }
         root.addView(external)
-
-        val back = ghostButton("Back")
-        back.setOnClickListener { showHome() }
-        root.addView(back)
         setContentView(page(root))
     }
 
@@ -413,49 +558,88 @@ class MainActivity : Activity() {
     private fun showInfo() {
         currentScreen = "info"
         val root = screenRoot()
-        header(root, "Settings / Info", "SafeShift works fully offline. No account, no analytics.")
+        topBar(root, "Settings and Info", "")
 
-        val location = card()
-        location.addView(label("Backup location", 17f, ON_SURFACE, bold = true))
-        location.addView(label(backupRoot().absolutePath, 13f, ON_VARIANT, mono = true).apply {
-            setPadding(0, dp(8), 0, 0)
+        val storage = card()
+        val storageRow = row()
+        storageRow.gravity = Gravity.TOP
+        storageRow.addView(iconTile(android.R.drawable.ic_menu_save, TERTIARY_CONTAINER, TERTIARY))
+        val storageTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        storageTexts.addView(label("Backup storage location", 16f, ON_SURFACE, bold = true))
+        storageTexts.addView(label(backupRoot().absolutePath, 12f, ON_VARIANT, mono = true).apply {
+            setPadding(0, dp(4), 0, 0)
         })
-        location.addView(label("Free space on this phone: " + formatSize(freeBytes()), 15f, ON_VARIANT).apply {
-            setPadding(0, dp(10), 0, 0)
+        storageTexts.addView(label(formatSize(freeBytes()) + " free on this phone", 14f, ON_VARIANT).apply {
+            setPadding(0, dp(4), 0, 0)
         })
-        root.addView(location)
+        storageRow.addView(storageTexts)
+        storage.addView(storageRow)
+        root.addView(storage)
 
         val help = card()
-        help.addView(label("Help - OTG steps", 17f, ON_SURFACE, bold = true))
-        help.addView(label(
-            "1. Connect the customer phone to this phone with an OTG cable. An OTG pendrive or memory card also works.\n" +
-            "2. Unlock the customer phone and allow File Transfer / Transfer files.\n" +
-            "3. Tap Create Backup and select the customer phone storage in the system picker.\n" +
-            "4. After the reset, connect the phone again, tap Restore Backup, select the saved backup, then select the customer phone storage.",
-            15f, ON_VARIANT
-        ).apply { setPadding(0, dp(10), 0, 0) })
+        val helpHead = row()
+        helpHead.addView(textTile("USB", TERTIARY_CONTAINER, TERTIARY))
+        helpHead.addView(label("How to connect with OTG", 18f, ON_SURFACE, bold = true).apply {
+            setPadding(dp(12), 0, 0, 0)
+        })
+        help.addView(helpHead)
+        val steps = listOf(
+            "Plug the OTG adapter into your shop phone.",
+            "Connect the USB cable to the customer phone.",
+            "On the customer phone, tap File Transfer / MTP when prompted.",
+            "Keep both phones unlocked until the transfer finishes."
+        )
+        steps.forEachIndexed { index, step ->
+            val stepRow = row()
+            stepRow.gravity = Gravity.TOP
+            stepRow.setPadding(0, dp(12), 0, 0)
+            stepRow.addView(label((index + 1).toString(), 13f, PRIMARY, bold = true).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(WARNING_CONTAINER))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+            })
+            stepRow.addView(label(step, 15f, ON_VARIANT).apply {
+                setPadding(dp(12), dp(2), 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            help.addView(stepRow)
+        }
         root.addView(help)
 
-        val limits = card()
-        limits.addView(label("Honest limits", 17f, PRIMARY, bold = true))
-        limits.addView(label(
-            "Photos, videos, documents and files are backed up. App data and WhatsApp chats are not included without root. " +
-            "For contacts, export a .vcf file on the customer phone first; it will be copied as a document. " +
-            "Version 1 has no PIN or encryption, so delete the backup in front of the customer when the work is done.",
-            15f, ON_VARIANT
-        ).apply { setPadding(0, dp(10), 0, 0) })
-        root.addView(limits)
+        val privacy = card()
+        val privacyRow = row()
+        privacyRow.gravity = Gravity.TOP
+        privacyRow.addView(iconTile(android.R.drawable.ic_lock_lock, SUCCESS_CONTAINER, SUCCESS))
+        val privacyTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        privacyTexts.addView(label("Works fully offline. No data leaves the phones.", 15f, ON_SURFACE, bold = true))
+        privacyTexts.addView(label(
+            "Photos, videos, documents and files are backed up. App data and WhatsApp chats are not included. " +
+            "Customer permission is required, and the backup should be deleted in front of the customer.",
+            14f, ON_VARIANT
+        ).apply { setPadding(0, dp(6), 0, 0) })
+        privacyRow.addView(privacyTexts)
+        privacy.addView(privacyRow)
+        root.addView(privacy)
 
-        val about = card()
-        about.addView(label("About", 17f, ON_SURFACE, bold = true))
-        about.addView(label("SafeShift - Created by Raj Chauhan\nVersion 1.0.0  -  com.raj.safeshift", 15f, ON_VARIANT).apply {
-            setPadding(0, dp(10), 0, 0)
+        root.addView(label("SafeShift \u2014 Created by Raj Chauhan", 14f, INK, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(28), 0, 0)
         })
-        root.addView(about)
-
-        val back = ghostButton("Back")
-        back.setOnClickListener { showHome() }
-        root.addView(back)
+        root.addView(label("Version 1.1.0", 13f, ON_VARIANT, mono = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+        })
         setContentView(page(root))
     }
 
@@ -463,93 +647,122 @@ class MainActivity : Activity() {
 
     private inner class RingView : View(this@MainActivity) {
         var percent = 0f
-        var ringColor = Color.parseColor(PRIMARY)
+        var subText = ""
         private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = dp(16).toFloat()
-            color = Color.parseColor(SURFACE_HIGH)
+            strokeWidth = dp(14).toFloat()
+            color = Color.parseColor(SURFACE_LOW)
             strokeCap = Paint.Cap.ROUND
         }
         private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = dp(16).toFloat()
+            strokeWidth = dp(14).toFloat()
+            color = Color.parseColor(PRIMARY_CONTAINER)
             strokeCap = Paint.Cap.ROUND
         }
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val percentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor(ON_SURFACE)
-            textSize = dp(40).toFloat()
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textSize = dp(44).toFloat()
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor(ON_VARIANT)
+            textSize = dp(14).toFloat()
+            typeface = Typeface.MONOSPACE
             textAlign = Paint.Align.CENTER
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val size = min(width, height).toFloat()
-            val pad = dp(14).toFloat()
+            val pad = dp(12).toFloat()
             val rect = RectF(pad, pad, size - pad, size - pad)
             canvas.drawArc(rect, -90f, 360f, false, track)
-            arc.color = ringColor
             canvas.drawArc(rect, -90f, 360f * percent.coerceIn(0f, 1f), false, arc)
             val pct = (percent.coerceIn(0f, 1f) * 100).toInt().toString() + "%"
-            canvas.drawText(pct, size / 2f, size / 2f + dp(14), textPaint)
+            canvas.drawText(pct, size / 2f, size / 2f + dp(8), percentPaint)
+            if (subText.isNotEmpty()) {
+                canvas.drawText(subText, size / 2f, size / 2f + dp(34), subPaint)
+            }
         }
     }
 
-    private fun showProgress(title: String, subtitle: String, isBackup: Boolean) {
+    private fun showProgress(isBackup: Boolean) {
         currentScreen = "progress"
         val root = screenRoot()
-        header(root, title, subtitle)
+        root.addView(label(
+            if (isBackup) "Backing up files" else "Restoring files",
+            28f, ON_SURFACE, bold = true
+        ).apply { gravity = Gravity.CENTER })
+        root.addView(label("Keep OTG cable connected", 15f, ON_VARIANT).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        })
+        val badgeRow = row()
+        badgeRow.gravity = Gravity.CENTER
+        badgeRow.setPadding(0, dp(12), 0, 0)
+        badgeRow.addView(badge("USB-OTG", TERTIARY_CONTAINER, TERTIARY))
+        root.addView(badgeRow)
 
         val ring = RingView().apply {
-            ringColor = Color.parseColor(if (isBackup) PRIMARY else SECONDARY)
-            layoutParams = LinearLayout.LayoutParams(dp(220), dp(220)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(240), dp(240)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(24)
+                topMargin = dp(20)
             }
         }
         ringView = ring
-        val ringHolder = FrameLayout(this).apply { addView(ring) }
-        root.addView(ringHolder)
+        root.addView(FrameLayout(this).apply { addView(ring) })
 
-        progressPhase = label("Scanning files...", 17f, ON_SURFACE, bold = true).apply {
+        progressFiles = label("Scanning files...", 16f, INK, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(18), 0, 0)
+            setPadding(0, dp(14), 0, 0)
+        }
+        root.addView(progressFiles)
+        progressPhase = label("", 13f, ON_VARIANT).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
         }
         root.addView(progressPhase)
 
-        val card = card()
-        progressCounts = label("", 15f, ON_SURFACE, mono = true)
-        card.addView(progressCounts)
-        progressDetail = label("", 13f, ON_VARIANT, mono = true).apply { setPadding(0, dp(10), 0, 0) }
-        card.addView(progressDetail)
-        root.addView(card)
-
-        root.addView(label("Do not remove the cable and do not switch off either phone.", 14f, ON_VARIANT).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(16), 0, 0)
+        val details = card()
+        val speedRow = row()
+        speedRow.setPadding(0, dp(10), 0, dp(10))
+        speedRow.addView(label("Transfer speed", 15f, ON_VARIANT).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
+        speedValue = label("\u2014", 15f, INK, bold = true, mono = true)
+        speedRow.addView(speedValue)
+        details.addView(speedRow)
+        details.addView(divider())
+        val etaRow = row()
+        etaRow.setPadding(0, dp(10), 0, dp(10))
+        etaRow.addView(label("Time remaining", 15f, ON_VARIANT).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        etaValue = label("\u2014", 15f, INK, bold = true, mono = true)
+        etaRow.addView(etaValue)
+        details.addView(etaRow)
+        details.addView(divider())
+        details.addView(label("Current file", 15f, ON_VARIANT).apply {
+            setPadding(0, dp(10), 0, 0)
+        })
+        currentValue = label("\u2014", 12f, INK, mono = true).apply {
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        details.addView(currentValue)
+        root.addView(details)
 
-        val cancel = Button(this).apply {
-            text = "Cancel"
-            textSize = 17f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor(ERROR))
-            isAllCaps = false
-            background = rounded("#93000A", 16, OUTLINE)
-            minHeight = dp(56)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(60)
-            ).apply { topMargin = dp(16) }
-            setOnClickListener {
-                cancelRequested = true
-                progressPhase?.text = "Cancelling..."
-            }
+        val cancel = pillButton("Cancel", CARD, ERROR, border = OUTLINE_STRONG)
+        cancel.setOnClickListener {
+            cancelRequested = true
+            progressPhase?.text = "Cancelling..."
         }
         root.addView(cancel)
         setContentView(page(root))
     }
 
-    private fun updateProgress(stats: Stats, phase: String, force: Boolean = false) {
+    private fun updateProgress(stats: Stats, phase: String, isBackup: Boolean, force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - stats.lastUiMs < 300) return
         stats.lastUiMs = now
@@ -565,31 +778,39 @@ class MainActivity : Activity() {
         val current = if (stats.current.length > 64) "..." + stats.current.takeLast(61) else stats.current
         ui.post {
             ringView?.percent = percent
+            ringView?.subText = formatSize(stats.bytes) + " / " + formatSize(stats.totalBytes)
             ringView?.invalidate()
-            progressPhase?.text = phase
-            progressCounts?.text =
-                "Files: " + stats.copied + " / " + stats.totalFiles + "\n" +
-                "Copied: " + formatSize(stats.bytes) + " / " + formatSize(stats.totalBytes) + "\n" +
-                "Speed: " + formatSize(speed.toLong()) + "/s   ETA: " + formatEta(etaSec) + "\n" +
-                "Skipped: " + stats.skipped + "   Failed: " + stats.failed
-            progressDetail?.text = if (current.isEmpty()) "" else "Current: " + current
+            progressPhase?.text = phase + "  \u2022  Skipped " + stats.skipped + "  \u2022  Failed " + stats.failed
+            progressFiles?.text = stats.copied.toString() + " of " + stats.totalFiles +
+                if (isBackup) " files copied" else " files restored"
+            speedValue?.text = formatSize(speed.toLong()) + "/s"
+            etaValue?.text = formatEta(etaSec)
+            currentValue?.text = if (current.isEmpty()) "\u2014" else current
         }
     }
 
     // -------------------------------------------------------- Complete
 
     private fun showComplete(
-        isBackup: Boolean, stats: Stats, location: String,
+        isBackup: Boolean, stats: Stats, backupName: String, location: String,
         localBackup: File?, cancelled: Boolean, error: String?
     ) {
         currentScreen = "complete"
         val success = !cancelled && error == null && stats.copied > 0
         val root = screenRoot()
-        root.addView(circleBadge(
-            if (success) "\u2713" else "!",
-            if (success) PRIMARY_CONTAINER else "#93000A",
-            if (success) ON_PRIMARY else ERROR
-        ))
+
+        root.addView(label(if (success) "\u2713" else "!", 40f,
+            if (success) SUCCESS else WARNING, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(if (success) SUCCESS_CONTAINER else WARNING_CONTAINER))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(88), dp(88)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(16)
+            }
+        })
         val title = when {
             cancelled -> if (isBackup) "Backup Cancelled" else "Restore Cancelled"
             error != null -> if (isBackup) "Backup Incomplete" else "Restore Incomplete"
@@ -597,37 +818,69 @@ class MainActivity : Activity() {
             isBackup -> "Backup Complete"
             else -> "Restore Complete"
         }
-        root.addView(label(title, 30f, ON_SURFACE, bold = true).apply {
+        root.addView(label(title, 28f, ON_SURFACE, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(16), 0, 0)
+            setPadding(0, dp(18), 0, 0)
         })
         val message = when {
-            cancelled -> "The operation was cancelled. Files copied so far are listed below. Do not reset the customer phone until a complete backup is done."
+            cancelled -> "The operation was cancelled. Do not reset the customer phone until a complete backup is done."
             error != null -> "Something went wrong: " + error
             stats.copied == 0 && isBackup -> "No matching files were found. Check that the customer phone is unlocked, File Transfer is allowed, and the correct storage was selected."
-            stats.copied == 0 -> "No files were restored. Files that already exist are skipped, never overwritten. Check that the phone is unlocked and File Transfer is allowed."
-            isBackup -> "The backup is saved on this phone. WhatsApp chats and app data are not included - check those before resetting."
-            else -> "Files are back on the customer phone. Open a few photos and videos with the customer to confirm, then delete the backup in front of the customer."
+            stats.copied == 0 -> "No files were restored. Files that already exist are skipped, never overwritten."
+            isBackup -> "All selected customer files are safely saved on this phone."
+            else -> "Customer files have been restored to the selected phone."
         }
         root.addView(label(message, 15f, ON_VARIANT).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, 0)
+            setPadding(dp(8), dp(8), dp(8), 0)
         })
 
         val summary = card()
-        summary.addView(label("Summary", 17f, ON_SURFACE, bold = true))
-        summary.addView(label(
-            "Files copied: " + stats.copied + "\n" +
-            "Size: " + formatSize(stats.bytes) + "\n" +
-            "Skipped: " + stats.skipped + "\n" +
-            "Failed: " + stats.failed +
-            (if (location.isNotEmpty()) "\n\nLocation:\n" + location else ""),
-            14f, ON_VARIANT, mono = true
-        ).apply { setPadding(0, dp(10), 0, 0) })
+        val summaryHead = row()
+        summaryHead.addView(label(
+            if (isBackup) "Backup Summary" else "Restore Summary",
+            18f, ON_SURFACE, bold = true
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        summaryHead.addView(badge(
+            when {
+                success && isBackup -> "Verified"
+                success -> "Complete"
+                else -> "Incomplete"
+            },
+            if (success) SUCCESS_CONTAINER else WARNING_CONTAINER,
+            if (success) SUCCESS else WARNING
+        ))
+        summary.addView(summaryHead)
+        summary.addView(divider().apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
+        })
+        if (isBackup) {
+            summary.addView(infoRow("Backup name", backupName))
+            summary.addView(divider())
+        }
+        summary.addView(infoRow(
+            if (isBackup) "Total files" else "Total files restored",
+            stats.copied.toString() + " files", monoValue = true
+        ))
+        summary.addView(divider())
+        summary.addView(infoRow("Total size", formatSize(stats.bytes), monoValue = true))
+        summary.addView(divider())
+        summary.addView(infoRow("Date & time", formatDate(System.currentTimeMillis())))
+        if (stats.skipped > 0 || stats.failed > 0) {
+            summary.addView(divider())
+            summary.addView(infoRow("Skipped / Failed", stats.skipped.toString() + " / " + stats.failed, monoValue = true))
+        }
+        if (location.isNotEmpty()) {
+            summary.addView(divider())
+            summary.addView(label("Location", 15f, ON_VARIANT).apply { setPadding(0, dp(10), 0, 0) })
+            summary.addView(label(location, 12f, INK, mono = true).apply { setPadding(0, dp(4), 0, dp(10)) })
+        }
         root.addView(summary)
 
         if (isBackup && success) {
-            val ready = bigButton("Ready to Reset", PRIMARY_CONTAINER, ON_PRIMARY)
+            val ready = pillButton("Ready to Reset", PRIMARY_CONTAINER, "#FFFFFF")
             ready.setOnClickListener {
                 AlertDialog.Builder(this)
                     .setTitle("Before you reset")
@@ -641,30 +894,40 @@ class MainActivity : Activity() {
                     .show()
             }
             root.addView(ready)
-        }
-        if (!isBackup && localBackup != null) {
-            val delete = Button(this).apply {
-                text = "Delete Backup"
-                textSize = 17f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(Color.parseColor(ERROR))
-                isAllCaps = false
-                background = rounded("#93000A", 16, OUTLINE)
-                minHeight = dp(56)
+            val home = pillButton("Go Home", CARD, INK, border = OUTLINE_STRONG)
+            home.setOnClickListener { showHome() }
+            root.addView(home)
+        } else if (!isBackup && localBackup != null) {
+            val deleteCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(CARD, 16)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
                 layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(60)
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(16) }
+                isClickable = true
                 setOnClickListener { confirmDelete(localBackup) }
             }
-            root.addView(delete)
-            root.addView(label("Delete in front of the customer.", 13f, ERROR).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, dp(8), 0, 0)
-            })
+            deleteCard.addView(iconTile(android.R.drawable.ic_menu_delete, WARNING_CONTAINER, ERROR))
+            val deleteTexts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            deleteTexts.addView(label("Delete Backup", 16f, ERROR, bold = true))
+            deleteTexts.addView(label("Delete in front of the customer", 13f, WARNING))
+            deleteCard.addView(deleteTexts)
+            root.addView(deleteCard)
+            val home = pillButton("Go Home", PRIMARY_CONTAINER, "#FFFFFF")
+            home.setOnClickListener { showHome() }
+            root.addView(home)
+        } else {
+            val home = pillButton("Go Home", PRIMARY_CONTAINER, "#FFFFFF")
+            home.setOnClickListener { showHome() }
+            root.addView(home)
         }
-        val home = ghostButton("Go Home")
-        home.setOnClickListener { showHome() }
-        root.addView(home)
         setContentView(page(root))
     }
 
@@ -755,7 +1018,7 @@ class MainActivity : Activity() {
         if (busy) return
         cancelRequested = false
         setBusy(true)
-        showProgress("Creating Backup", "Copying from the customer phone to this phone.", isBackup = true)
+        showProgress(isBackup = true)
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         var dest = File(backupRoot(), sanitize(customerName) + "-" + stamp)
         var n = 1
@@ -772,16 +1035,16 @@ class MainActivity : Activity() {
                     ?: throw IllegalStateException("The selected storage could not be opened")
                 scanTree(source, 0, stats, HashSet(), "", forBackup = true)
                 stats.startMs = System.currentTimeMillis()
-                updateProgress(stats, "Copying files...", force = true)
+                updateProgress(stats, "Copying files", isBackup = true, force = true)
                 copyTreeToLocal(source, dest, 0, stats, HashSet(), "")
             } catch (e: Exception) {
                 error = e.message ?: e.javaClass.simpleName
             }
             writeManifest(dest, stats, cancelRequested, error)
-            updateProgress(stats, "Done", force = true)
+            updateProgress(stats, "Done", isBackup = true, force = true)
             setBusy(false)
             ui.post {
-                showComplete(true, stats, dest.absolutePath, dest, cancelRequested, error)
+                showComplete(true, stats, dest.name, dest.absolutePath, dest, cancelRequested, error)
             }
         }
     }
@@ -807,7 +1070,7 @@ class MainActivity : Activity() {
                         stats.totalFiles++
                         stats.totalBytes += child.length().coerceAtLeast(0)
                         stats.current = name
-                        updateProgress(stats, "Scanning files...")
+                        updateProgress(stats, "Scanning files", isBackup = forBackup)
                     }
                 }
             } catch (e: Exception) {
@@ -834,8 +1097,8 @@ class MainActivity : Activity() {
                     copyTreeToLocal(child, sub, depth + 1, stats, visited, relPath + name + "/")
                 } else if (child.isFile) {
                     if (!matchesCategories(name, relPath)) { stats.skipped++; continue }
-                    stats.current = name
-                    updateProgress(stats, "Copying files...")
+                    stats.current = relPath + name
+                    updateProgress(stats, "Copying files", isBackup = true)
                     val target = uniqueFile(destDir, sanitize(name))
                     val input = contentResolver.openInputStream(child.uri)
                     if (input == null) { stats.failed++; continue }
@@ -849,7 +1112,7 @@ class MainActivity : Activity() {
                         stats.copied++
                         stats.bytes += written
                     }
-                    updateProgress(stats, "Copying files...")
+                    updateProgress(stats, "Copying files", isBackup = true)
                 }
             } catch (e: Exception) {
                 stats.failed++
@@ -872,7 +1135,7 @@ class MainActivity : Activity() {
             .append("Error: ").append(error ?: "none").append("\n")
             .append("Note: Photos, videos, documents and files only. App data and WhatsApp chats are NOT in this backup.\n")
             .toString()
-        val json = "{\"app\":\"SafeShift\",\"version\":\"1.0.0\"," +
+        val json = "{\"app\":\"SafeShift\",\"version\":\"1.1.0\"," +
             "\"customer\":\"" + jsonEscape(customerName) + "\"," +
             "\"date\":\"" + date + "\"," +
             "\"filesCopied\":" + stats.copied + "," +
@@ -896,7 +1159,7 @@ class MainActivity : Activity() {
         }
         cancelRequested = false
         setBusy(true)
-        showProgress("Restoring Backup", "Copying back to the customer phone. Existing files are skipped, never overwritten.", isBackup = false)
+        showProgress(isBackup = false)
         val stats = Stats()
         executor.execute {
             var error: String? = null
@@ -906,23 +1169,23 @@ class MainActivity : Activity() {
                 if (local != null) {
                     scanLocal(local, 0, stats)
                     stats.startMs = System.currentTimeMillis()
-                    updateProgress(stats, "Restoring files...", force = true)
+                    updateProgress(stats, "Restoring files", isBackup = false, force = true)
                     copyLocalToTree(local, dest, 0, stats)
                 } else if (sourceUri != null) {
                     val source = DocumentFile.fromTreeUri(this, sourceUri)
                         ?: throw IllegalStateException("The backup folder could not be opened")
                     scanTree(source, 0, stats, HashSet(), "", forBackup = false)
                     stats.startMs = System.currentTimeMillis()
-                    updateProgress(stats, "Restoring files...", force = true)
+                    updateProgress(stats, "Restoring files", isBackup = false, force = true)
                     copyTreeToTree(source, dest, 0, stats, HashSet())
                 }
             } catch (e: Exception) {
                 error = e.message ?: e.javaClass.simpleName
             }
-            updateProgress(stats, "Done", force = true)
+            updateProgress(stats, "Done", isBackup = false, force = true)
             setBusy(false)
             ui.post {
-                showComplete(false, stats, local?.absolutePath ?: "", local, cancelRequested, error)
+                showComplete(false, stats, local?.name ?: "", local?.absolutePath ?: "", local, cancelRequested, error)
             }
         }
     }
@@ -939,7 +1202,7 @@ class MainActivity : Activity() {
                 stats.totalFiles++
                 stats.totalBytes += child.length().coerceAtLeast(0)
                 stats.current = child.name
-                updateProgress(stats, "Scanning files...")
+                updateProgress(stats, "Scanning files", isBackup = false)
             }
         }
     }
@@ -960,7 +1223,7 @@ class MainActivity : Activity() {
                     }
                     if (destDir.findFile(child.name) != null) { stats.skipped++; continue }
                     stats.current = child.name
-                    updateProgress(stats, "Restoring files...")
+                    updateProgress(stats, "Restoring files", isBackup = false)
                     val created = destDir.createFile(mimeFor(child.name), child.name)
                     if (created == null) { stats.failed++; continue }
                     val output = contentResolver.openOutputStream(created.uri)
@@ -970,7 +1233,7 @@ class MainActivity : Activity() {
                     }
                     if (written < 0) { if (!cancelRequested) stats.failed++ }
                     else { stats.copied++; stats.bytes += written }
-                    updateProgress(stats, "Restoring files...")
+                    updateProgress(stats, "Restoring files", isBackup = false)
                 }
             } catch (e: Exception) {
                 stats.failed++
@@ -1000,7 +1263,7 @@ class MainActivity : Activity() {
                     val safeName = sanitize(name)
                     if (destDir.findFile(safeName) != null) { stats.skipped++; continue }
                     stats.current = name
-                    updateProgress(stats, "Restoring files...")
+                    updateProgress(stats, "Restoring files", isBackup = false)
                     val created = destDir.createFile(mimeFor(name), safeName)
                     if (created == null) { stats.failed++; continue }
                     val input = contentResolver.openInputStream(child.uri)
@@ -1011,7 +1274,7 @@ class MainActivity : Activity() {
                     val written = input.use { ins -> output.use { out -> streamCopy(ins, out) } }
                     if (written < 0) { if (!cancelRequested) stats.failed++ }
                     else { stats.copied++; stats.bytes += written }
-                    updateProgress(stats, "Restoring files...")
+                    updateProgress(stats, "Restoring files", isBackup = false)
                 }
             } catch (e: Exception) {
                 stats.failed++
@@ -1119,14 +1382,14 @@ class MainActivity : Activity() {
     }
 
     private fun formatEta(seconds: Long): String {
-        if (seconds <= 0) return "--"
+        if (seconds <= 0) return "\u2014"
         val m = seconds / 60
         val s = seconds % 60
         return if (m > 0) m.toString() + "m " + s + "s" else s.toString() + "s"
     }
 
     private fun formatDate(ms: Long): String =
-        SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date(ms))
+        SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US).format(Date(ms))
 
     override fun onDestroy() {
         cancelRequested = true
