@@ -1,9 +1,6 @@
 name: SafeShift Nightly APK
 
 "on":
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -58,7 +55,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s\n' \
-            'SafeShift v1.0.0 (com.raj.safeshift) - nightly build from main.' \
+            'SafeShift v1.1.0 (com.raj.safeshift) - nightly build from main.' \
             '' \
             'OTG backup. Restore after reset. Created by Raj Chauhan.' \
             '' \
