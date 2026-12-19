@@ -1,8 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- No internet, no broad storage permission: all file access goes
-         through the system folder picker (Storage Access Framework). -->
+    <!-- Helper mode scans this phone's installed apps so the list can be
+         exported and carried over OTG with the backup. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+    <!-- Lets restore open the system install confirmation for backed-up APKs.
+         Silent install is not possible without root / device-owner. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- No internet permission: file access goes through the system folder
+         picker (Storage Access Framework). Play Store opens via intent. -->
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -19,6 +28,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <receiver
+            android:name=".InstallReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

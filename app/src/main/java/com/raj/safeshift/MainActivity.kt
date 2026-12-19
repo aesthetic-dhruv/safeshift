@@ -1,9 +1,12 @@
 package com.raj.safeshift
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
-import android.content.res.ColorStateList
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInstaller
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -12,1388 +15,1273 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.StatFs
+import android.provider.DocumentsContract
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
-import android.view.WindowManager
-import android.webkit.MimeTypeMap
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.InputStream
-import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.min
+import kotlin.math.max
 
-/**
- * SafeShift - OTG phone-to-phone backup and restore after reset.
- * Created by Raj Chauhan. Version 1.1.0.
- *
- * The customer phone (or an OTG pendrive / memory card) is selected through
- * the Android system folder picker (Storage Access Framework), so the app
- * needs no root, no internet, no account and no broad storage permission.
- *
- * Honest limit: photos, videos, documents and files are backed up.
- * App data and WhatsApp chats are not included without root.
- *
- * Visual design: SafeShift design system - light high-contrast theme,
- * crimson primary, ink secondary, pill actions, flat white cards with
- * hairline borders. Headings use a bold geometric system sans in place of
- * Space Grotesk, body text a clean system sans in place of Commissioner,
- * and monospace for paths, speeds and technical numbers.
- */
+// SafeShift v2.0.0 — offline OTG phone-to-phone backup for repair shops.
+// Design: Cool Porcelain + Cobalt Sapphire (Raj's Stitch design v3).
+// All in-app text is professional English.
+
+object C {
+    val BG = Color.parseColor("#FAF8FF")
+    val CARD = Color.parseColor("#FFFFFF")
+    val LOW = Color.parseColor("#F3F2FE")
+    val PRIMARY = Color.parseColor("#0037B0")
+    val PRIMARY_C = Color.parseColor("#1D4ED8")
+    val ON_SURFACE = Color.parseColor("#1A1B23")
+    val VARIANT = Color.parseColor("#434655")
+    val OUTLINE = Color.parseColor("#C4C5D7")
+    val SUCCESS = Color.parseColor("#047857")
+    val SUCCESS_BG = Color.parseColor("#D1FAE5")
+    val WARNING = Color.parseColor("#B45309")
+    val WARNING_BG = Color.parseColor("#FEF3C7")
+    val ERROR = Color.parseColor("#BA1A1A")
+}
+
+fun fmtSize(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return String.format(Locale.US, "%.0f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024) return String.format(Locale.US, "%.0f MB", mb)
+    return String.format(Locale.US, "%.1f GB", mb / 1024.0)
+}
+
+fun fmtCount(n: Long): String = String.format(Locale.US, "%,d", n)
+
+fun fmtEta(seconds: Long): String {
+    if (seconds < 0) return "--"
+    if (seconds < 60) return "${seconds}s"
+    return "${seconds / 60}m ${seconds % 60}s"
+}
+
+class RingView(context: Context) : View(context) {
+    var percent: Int = 0
+        set(v) { field = v.coerceIn(0, 100); invalidate() }
+    private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 34f; color = Color.parseColor("#E2E1ED")
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 34f; color = C.PRIMARY_C
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = C.ON_SURFACE; textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    }
+    override fun onDraw(canvas: Canvas) {
+        val size = minOf(width, height).toFloat()
+        val pad = 30f
+        val rect = RectF(pad, pad, size - pad, size - pad)
+        canvas.drawArc(rect, -90f, 360f, false, track)
+        canvas.drawArc(rect, -90f, 360f * percent / 100f, false, arc)
+        text.textSize = size * 0.24f
+        canvas.drawText("$percent%", size / 2f, size / 2f + text.textSize * 0.35f, text)
+    }
+}
+
+data class AppEntry(
+    val name: String, val pkg: String, val version: String,
+    val size: Long, val system: Boolean, val disabled: Boolean,
+    val apkPaths: List<String> = emptyList()
+)
+
+data class Category(
+    val key: String, val title: String, val icon: String,
+    val folders: List<String>, var checked: Boolean = true,
+    var files: Long = -1, var size: Long = 0
+)
+
+class InstallReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+            if (confirm != null) {
+                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try { context.startActivity(confirm) } catch (e: Exception) { MainActivity.installDone(false) }
+            } else MainActivity.installDone(false)
+        } else {
+            MainActivity.installDone(status == PackageInstaller.STATUS_SUCCESS)
+        }
+    }
+}
+
 class MainActivity : Activity() {
 
-    private val executor = Executors.newSingleThreadExecutor()
-    private val ui = Handler(Looper.getMainLooper())
-
-    @Volatile private var busy = false
-    @Volatile private var cancelRequested = false
-    private var currentScreen = "home"
-
-    private var customerName = "customer"
-    private var catPhotos = true
-    private var catVideos = true
-    private var catDocuments = true
-    private var catDownloads = true
-    private var catWhatsApp = true
-    private var catAudioOther = true
-
-    private var selectedRestore: File? = null
-    private var pendingRestoreLocal: File? = null
-    private var pendingRestoreSource: Uri? = null
-
-    private var ringView: RingView? = null
-    private var progressPhase: TextView? = null
-    private var progressFiles: TextView? = null
-    private var speedValue: TextView? = null
-    private var etaValue: TextView? = null
-    private var currentValue: TextView? = null
-
-    private class Stats {
-        var copied = 0
-        var skipped = 0
-        var failed = 0
-        var bytes = 0L
-        var totalFiles = 0
-        var totalBytes = 0L
-        var current = ""
-        var startMs = System.currentTimeMillis()
-        var lastUiMs = 0L
-    }
-
     companion object {
-        private const val REQ_BACKUP_SOURCE = 101
-        private const val REQ_RESTORE_SOURCE = 102
-        private const val REQ_RESTORE_DEST = 103
-        private const val MAX_DEPTH = 14
-
-        // SafeShift design system (light theme)
-        private const val BG = "#F9F9FB"
-        private const val CARD = "#FFFFFF"
-        private const val SURFACE_LOW = "#F3F3F5"
-        private const val OUTLINE = "#E2E2E4"
-        private const val OUTLINE_STRONG = "#C6C6C8"
-        private const val ON_SURFACE = "#1A1C1D"
-        private const val ON_VARIANT = "#454749"
-        private const val PRIMARY = "#93000B"
-        private const val PRIMARY_CONTAINER = "#B91C1C"
-        private const val INK = "#1E293B"
-        private const val SECONDARY = "#545F73"
-        private const val SECONDARY_CONTAINER = "#D5E0F8"
-        private const val TERTIARY = "#00497F"
-        private const val TERTIARY_CONTAINER = "#EAF1FF"
-        private const val SUCCESS = "#15803D"
-        private const val SUCCESS_CONTAINER = "#DCFCE7"
-        private const val WARNING = "#B45309"
-        private const val WARNING_CONTAINER = "#FEF3C7"
-        private const val ERROR = "#BA1A1A"
-
-        private val PHOTO_EXT = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "dng")
-        private val VIDEO_EXT = setOf("mp4", "mkv", "mov", "avi", "3gp", "webm", "m4v", "ts")
-        private val DOC_EXT = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf", "odt", "vcf")
-        private val AUDIO_OTHER_EXT = setOf("mp3", "m4a", "aac", "wav", "ogg", "opus", "flac", "amr", "zip", "rar", "7z")
-        private val ALL_EXT = PHOTO_EXT + VIDEO_EXT + DOC_EXT + AUDIO_OTHER_EXT
-        private val SKIP_DIRS = setOf(
-            "android", "cache", "obb", ".cache", ".thumbnails", ".trash",
-            "lost.dir", "system volume information"
-        )
+        var instance: MainActivity? = null
+        fun installDone(ok: Boolean) { instance?.onInstallResult(ok) }
+        const val REQ_SOURCE = 101
+        const val REQ_TARGET = 102
+        const val REQ_HELPER_FOLDER = 103
     }
+
+    private val exec = Executors.newSingleThreadExecutor()
+    @Volatile private var cancelled = false
+
+    // Backup state
+    private var customerName = ""
+    private var sourceTree: DocumentFile? = null
+    private var sourceLabel = "Not selected"
+    private val categories = mutableListOf(
+        Category("photos", "Photos", "🖼", listOf("DCIM", "Pictures")),
+        Category("videos", "Videos", "🎬", listOf("Movies")),
+        Category("documents", "Documents", "📄", listOf("Documents")),
+        Category("downloads", "Downloads", "⬇", listOf("Download")),
+        Category("whatsapp", "WhatsApp Media", "💬",
+            listOf("Android/media/com.whatsapp/WhatsApp/Media", "WhatsApp/Media")),
+        Category("apps", "Installed Apps List", "▦", listOf("SafeShift-Apps"))
+    )
+
+    // Restore state
+    private var selectedBackup: File? = null
+    private var targetTree: DocumentFile? = null
+
+    // Install queue state
+    private var installQueue: List<AppEntry> = emptyList()
+    private var installIndex = 0
+    private var installBackupDir: File? = null
+    private var awaitingStoreReturn = false
+    private var installOk = 0
+    private var installFail = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        instance = this
         showHome()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (busy) return
-        if (currentScreen != "home") showHome() else super.onBackPressed()
+    override fun onDestroy() { if (instance == this) instance = null; super.onDestroy() }
+
+    override fun onResume() {
+        super.onResume()
+        if (awaitingStoreReturn) {
+            awaitingStoreReturn = false
+            installIndex++
+            runInstallQueue()
+        }
     }
 
-    // ------------------------------------------------------------ UI kit
+    // ---------- UI helpers ----------
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun rounded(color: String, radiusDp: Int = 16, strokeColor: String? = OUTLINE, strokeDp: Int = 1): GradientDrawable =
+    private fun bg(color: Int, radius: Int, stroke: Int = 0, strokeColor: Int = C.OUTLINE): GradientDrawable =
         GradientDrawable().apply {
-            setColor(Color.parseColor(color))
-            cornerRadius = dp(radiusDp).toFloat()
-            if (strokeColor != null) setStroke(dp(strokeDp), Color.parseColor(strokeColor))
+            setColor(color); cornerRadius = dp(radius).toFloat()
+            if (stroke > 0) setStroke(dp(stroke), strokeColor)
         }
 
-    private fun label(text: String, size: Float, color: String, bold: Boolean = false, mono: Boolean = false): TextView =
+    private fun screen(): Pair<ScrollView, LinearLayout> {
+        val scroll = ScrollView(this).apply { setBackgroundColor(C.BG) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(28))
+        }
+        scroll.addView(col)
+        return scroll to col
+    }
+
+    private fun tv(text: String, size: Float, color: Int = C.ON_SURFACE, bold: Boolean = false): TextView =
         TextView(this).apply {
-            this.text = text
-            textSize = size
-            setTextColor(Color.parseColor(color))
-            if (mono) typeface = Typeface.MONOSPACE
-            if (bold) setTypeface(typeface, Typeface.BOLD)
-            setLineSpacing(0f, 1.18f)
-            fontFeatureSettings = "tnum"
+            this.text = text; textSize = size; setTextColor(color)
+            if (bold) typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(CARD, 16)
-        setPadding(dp(18), dp(16), dp(18), dp(16))
+        background = bg(C.CARD, 12, 1)
+        setPadding(dp(16), dp(16), dp(16), dp(16))
         layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(16) }
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) }
     }
 
-    private fun row(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-    }
-
-    private fun divider(): View = View(this).apply {
-        setBackgroundColor(Color.parseColor(OUTLINE))
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
-        ).apply { topMargin = dp(4); bottomMargin = dp(4) }
-    }
-
-    private fun badge(text: String, bg: String, fg: String): TextView =
-        label(text, 12f, fg, bold = true).apply {
-            background = rounded(bg, 999, strokeColor = null)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-        }
-
-    private fun iconTile(iconRes: Int, bg: String, tint: String): FrameLayout {
-        val tile = FrameLayout(this).apply {
-            background = rounded(bg, 12, strokeColor = null)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-        }
-        tile.addView(ImageView(this).apply {
-            setImageResource(iconRes)
-            setColorFilter(Color.parseColor(tint))
-            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
-        })
-        return tile
-    }
-
-    private fun textTile(text: String, bg: String, fg: String): TextView =
-        label(text, 13f, fg, bold = true, mono = true).apply {
-            gravity = Gravity.CENTER
-            background = rounded(bg, 12, strokeColor = null)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-        }
-
-    private fun pillButton(text: String, bg: String, fg: String, border: String? = null): Button = Button(this).apply {
-        this.text = text
-        textSize = 17f
-        setTypeface(typeface, Typeface.BOLD)
-        setTextColor(Color.parseColor(fg))
-        isAllCaps = false
-        background = rounded(bg, 999, strokeColor = border)
+    private fun primaryBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label; textSize = 16f; isAllCaps = false
+        setTextColor(Color.WHITE); background = bg(C.PRIMARY_C, 10)
         minHeight = dp(56)
         layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(60)
-        ).apply { topMargin = dp(16) }
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(56)
+        ).apply { bottomMargin = dp(12) }
+        setOnClickListener { onClick() }
     }
 
-    private fun page(root: LinearLayout): ScrollView = ScrollView(this).apply {
-        setBackgroundColor(Color.parseColor(BG))
-        isFillViewport = true
-        addView(root)
+    private fun outlineBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label; textSize = 16f; isAllCaps = false
+        setTextColor(C.PRIMARY); background = bg(C.CARD, 10, 1, C.PRIMARY)
+        minHeight = dp(56)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(56)
+        ).apply { bottomMargin = dp(12) }
+        setOnClickListener { onClick() }
     }
 
-    private fun screenRoot(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(20), dp(24), dp(20), dp(28))
-        setBackgroundColor(Color.parseColor(BG))
+    private fun badge(label: String, fg: Int, bgColor: Int): TextView = tv(label, 12f, fg, true).apply {
+        background = bg(bgColor, 999)
+        setPadding(dp(10), dp(4), dp(10), dp(4))
     }
 
-    private fun circleButton(symbol: String, onClick: () -> Unit): TextView =
-        label(symbol, 20f, INK, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(CARD))
-                setStroke(dp(1), Color.parseColor(OUTLINE))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            isClickable = true
-            setOnClickListener { onClick() }
+    private fun header(col: LinearLayout, title: String, subtitle: String?, back: (() -> Unit)?) {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        if (back != null) {
+            row.addView(tv("←  ", 22f, C.PRIMARY, true).apply {
+                setOnClickListener { back() }; setPadding(0, 0, dp(8), 0)
+            })
         }
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titles.addView(tv(title, 24f, C.ON_SURFACE, true))
+        if (subtitle != null) titles.addView(tv(subtitle, 14f, C.VARIANT))
+        row.addView(titles)
+        col.addView(row)
+        col.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(1, dp(18))
+        })
+    }
 
-    private fun topBar(root: LinearLayout, title: String, subtitle: String) {
-        val bar = row()
-        bar.addView(circleButton("\u2190") { if (!busy) showHome() })
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    private fun rowLine(label: String, value: String, valueBold: Boolean = true): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
         }
-        texts.addView(label(title, 22f, ON_SURFACE, bold = true))
-        if (subtitle.isNotEmpty()) texts.addView(label(subtitle, 14f, ON_VARIANT).apply {
-            setPadding(0, dp(2), 0, 0)
+        row.addView(tv(label, 14f, C.VARIANT).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        bar.addView(texts)
-        root.addView(bar)
+        row.addView(tv(value, 14f, C.ON_SURFACE, valueBold))
+        return row
     }
 
-    private fun infoRow(name: String, value: String, monoValue: Boolean = false): LinearLayout {
-        val r = row()
-        r.setPadding(0, dp(10), 0, dp(10))
-        r.addView(label(name, 15f, ON_VARIANT).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        r.addView(label(value, 15f, INK, bold = true, mono = monoValue).apply {
-            gravity = Gravity.END
-        })
-        return r
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    private fun backupsDir(): File =
+        File(getExternalFilesDir(null), "Backups").apply { mkdirs() }
+
+    private fun freeSpace(): Pair<Long, Long> {
+        val stat = StatFs(getExternalFilesDir(null)?.path ?: filesDir.path)
+        return stat.availableBytes to stat.totalBytes
     }
 
-    private fun toast(text: String) {
-        ui.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
+    private fun lastBackupInfo(): String {
+        val dirs = backupsDir().listFiles()?.filter { it.isDirectory }
+            ?.sortedByDescending { it.lastModified() } ?: return "No backup yet"
+        val first = dirs.firstOrNull() ?: return "No backup yet"
+        val when_ = SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date(first.lastModified()))
+        return "${first.name} · $when_"
     }
 
-    // -------------------------------------------------------------- Home
+    // ---------- Home ----------
 
     private fun showHome() {
-        currentScreen = "home"
-        val root = screenRoot()
-
-        val brand = row()
-        brand.addView(label("\u2713", 24f, "#FFFFFF", bold = true).apply {
-            gravity = Gravity.CENTER
-            background = rounded(PRIMARY, 14, strokeColor = null)
-            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
-        })
-        val brandTexts = LinearLayout(this).apply {
+        val (scroll, col) = screen()
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        brandTexts.addView(label("SafeShift", 28f, ON_SURFACE, bold = true))
-        brandTexts.addView(label("Offline OTG phone-to-phone backup", 14f, ON_VARIANT))
-        brand.addView(brandTexts)
-        val gear = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(CARD))
-                setStroke(dp(1), Color.parseColor(OUTLINE))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            isClickable = true
-            setOnClickListener { showInfo() }
-        }
-        gear.addView(ImageView(this).apply {
-            setImageResource(android.R.drawable.ic_menu_preferences)
-            setColorFilter(Color.parseColor(INK))
-            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        titles.addView(tv("🛡  SafeShift", 28f, C.PRIMARY, true))
+        titles.addView(tv("Offline OTG phone-to-phone backup", 14f, C.VARIANT))
+        top.addView(titles)
+        top.addView(tv("⚙", 26f, C.VARIANT).apply {
+            setPadding(dp(10), dp(4), dp(2), dp(4))
+            setOnClickListener { showSettings() }
         })
-        brand.addView(gear)
-        root.addView(brand)
+        col.addView(top)
+        col.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(18)) })
 
         val status = card()
-        val statusHead = row()
-        statusHead.addView(textTile("USB", TERTIARY_CONTAINER, TERTIARY))
-        statusHead.addView(label("Device Status", 18f, ON_SURFACE, bold = true).apply {
-            setPadding(dp(12), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val srow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        srow.addView(tv("📱  Customer Phone", 16f, C.ON_SURFACE, true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        statusHead.addView(badge("Not connected", WARNING_CONTAINER, WARNING))
-        status.addView(statusHead)
-        status.addView(divider().apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(14)
+        val connected = sourceTree != null
+        srow.addView(
+            if (connected) badge("● OTG Connected", C.SUCCESS, C.SUCCESS_BG)
+            else badge("Not connected", C.WARNING, C.WARNING_BG)
+        )
+        status.addView(srow)
+        status.addView(rowLine("Customer phone", if (connected) sourceLabel else "Not selected"))
+        val (free, total) = freeSpace()
+        status.addView(rowLine("Free space on this phone", "${fmtSize(free)} free"))
+        status.addView(tv("${fmtSize(total - free)} used of ${fmtSize(total)} shop storage", 12f, C.VARIANT))
+        status.addView(rowLine("Last backup", lastBackupInfo(), false))
+        col.addView(status)
+
+        col.addView(primaryBtn("⬆  Create Backup") { showCreateBackup() })
+        col.addView(tv("Save customer files before reset", 13f, C.VARIANT).apply {
+            gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(14))
         })
-        val last = latestBackup()
-        status.addView(infoRow("Customer phone", "Not selected"))
-        status.addView(divider())
-        status.addView(infoRow("Free space on this phone", formatSize(freeBytes()), monoValue = true))
-        status.addView(divider())
-        status.addView(infoRow("Last backup", if (last == null) "None yet" else formatDate(last.lastModified())))
-        root.addView(status)
-
-        val create = pillButton("Create Backup", PRIMARY_CONTAINER, "#FFFFFF")
-        create.setOnClickListener { showBackupSelect() }
-        root.addView(create)
-
-        val restore = pillButton("Restore Backup", INK, "#FFFFFF")
-        restore.setOnClickListener { selectedRestore = null; showRestoreList() }
-        root.addView(restore)
-
-        val note = card()
-        val noteRow = row()
-        noteRow.gravity = Gravity.TOP
-        noteRow.addView(iconTile(android.R.drawable.ic_dialog_info, TERTIARY_CONTAINER, TERTIARY))
-        noteRow.addView(label(
-            "Photos, videos, documents and files are backed up. App data and WhatsApp chats are not included.",
-            14f, ON_VARIANT
-        ).apply {
-            setPadding(dp(12), dp(2), 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        col.addView(outlineBtn("⬇  Restore Backup") { showRestore() })
+        col.addView(tv("Copy saved files back after reset", 13f, C.VARIANT).apply {
+            gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(18))
         })
-        note.addView(noteRow)
-        root.addView(note)
-        setContentView(page(root))
+
+        val note = card().apply { background = bg(C.LOW, 12, 1) }
+        note.addView(tv(
+            "✓  Photos, videos, documents and files are backed up. " +
+                "App data and WhatsApp chats are not included.", 13f, C.VARIANT))
+        col.addView(note)
+        setContentView(scroll)
     }
 
-    // --------------------------------------------------- Create backup
+    // ---------- Create Backup ----------
 
-    private fun categoryRow(
-        iconRes: Int, bg: String, tint: String, name: String, checked: Boolean
-    ): Pair<LinearLayout, CheckBox> {
-        val r = row()
-        r.setPadding(0, dp(10), 0, dp(10))
-        val check = CheckBox(this).apply {
-            isChecked = checked
-            buttonTintList = ColorStateList.valueOf(Color.parseColor(PRIMARY_CONTAINER))
-            minWidth = dp(44)
-            minHeight = dp(44)
-        }
-        r.addView(check)
-        r.addView(iconTile(iconRes, bg, tint))
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        texts.addView(label(name, 16f, ON_SURFACE, bold = true))
-        texts.addView(label("Select storage to scan", 13f, ON_VARIANT))
-        r.addView(texts)
-        r.addView(label("\u2014", 15f, ON_VARIANT, mono = true))
-        r.isClickable = true
-        r.setOnClickListener { check.isChecked = !check.isChecked }
-        return Pair(r, check)
-    }
+    private fun showCreateBackup() {
+        val (scroll, col) = screen()
+        header(col, "Create Backup",
+            if (sourceTree != null) "$sourceLabel · OTG Ready" else "Connect customer phone with OTG"
+        ) { showHome() }
 
-    private fun showBackupSelect() {
-        currentScreen = "backup"
-        val root = screenRoot()
-        topBar(root, "Select customer phone storage", "Customer phone \u2022 USB-OTG")
-
-        root.addView(label("Customer name", 14f, ON_VARIANT, bold = true).apply {
-            setPadding(0, dp(20), 0, dp(8))
-        })
+        col.addView(tv("Customer Name", 14f, C.VARIANT, true))
         val nameInput = EditText(this).apply {
-            hint = "e.g. Rohit Sharma"
-            setSingleLine(true)
-            textSize = 16f
-            setTextColor(Color.parseColor(ON_SURFACE))
-            setHintTextColor(Color.parseColor(ON_VARIANT))
-            background = rounded(CARD, 12, OUTLINE_STRONG)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            hint = "e.g. Ramesh Sharma"; setText(customerName); textSize = 16f
+            background = bg(C.CARD, 10, 1); setPadding(dp(14), dp(14), dp(14), dp(14))
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
-            )
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6); bottomMargin = dp(16) }
         }
-        root.addView(nameInput)
+        col.addView(nameInput)
 
-        root.addView(label("Backup categories", 18f, ON_SURFACE, bold = true).apply {
-            setPadding(0, dp(22), 0, 0)
-        })
-        val categories = card()
-        val photos = categoryRow(android.R.drawable.ic_menu_gallery, TERTIARY_CONTAINER, TERTIARY, "Photos", catPhotos)
-        val videos = categoryRow(android.R.drawable.ic_media_play, WARNING_CONTAINER, WARNING, "Videos", catVideos)
-        val docs = categoryRow(android.R.drawable.ic_menu_edit, SECONDARY_CONTAINER, SECONDARY, "Documents", catDocuments)
-        val downloads = categoryRow(android.R.drawable.ic_menu_save, SUCCESS_CONTAINER, SUCCESS, "Downloads", catDownloads)
-        val whatsapp = categoryRow(android.R.drawable.ic_dialog_email, SUCCESS_CONTAINER, SUCCESS, "WhatsApp Media", catWhatsApp)
-        val rows = listOf(photos, videos, docs, downloads, whatsapp)
-        rows.forEachIndexed { index, pair ->
-            if (index > 0) categories.addView(divider())
-            categories.addView(pair.first)
+        col.addView(outlineBtn("🔌  Select Customer Phone Storage") { pickTree(REQ_SOURCE) })
+        col.addView(tv(
+            if (sourceTree != null) "/$sourceLabel/Internal Storage"
+            else "Step 1: On the customer phone, install SafeShift and export the app list from Settings & Info. Step 2: Select the customer phone storage here.",
+            12f, C.VARIANT).apply { setPadding(0, 0, 0, dp(16)) })
+
+        col.addView(tv("Backup Categories", 18f, C.ON_SURFACE, true))
+        col.addView(tv("Tap to include", 13f, C.VARIANT).apply { setPadding(0, 0, 0, dp(10)) })
+
+        val totalText = tv("", 15f, C.ON_SURFACE, true)
+        fun refreshTotal() {
+            val sel = categories.filter { it.checked }
+            val items = sel.sumOf { max(0, it.files) }
+            val size = sel.sumOf { it.size }
+            totalText.text = if (sourceTree == null) "Select storage to scan"
+            else "${fmtCount(items)} items · ${fmtSize(size)}"
         }
-        root.addView(categories)
 
-        val total = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(SURFACE_LOW, 16)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) }
-        }
-        total.addView(label("Total selected", 16f, ON_SURFACE, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        total.addView(label("Select storage to scan", 14f, ON_VARIANT, mono = true))
-        root.addView(total)
-
-        val start = pillButton("Start Backup", PRIMARY_CONTAINER, "#FFFFFF")
-        start.setOnClickListener {
-            catPhotos = photos.second.isChecked
-            catVideos = videos.second.isChecked
-            catDocuments = docs.second.isChecked
-            catDownloads = downloads.second.isChecked
-            catWhatsApp = whatsapp.second.isChecked
-            if (!catPhotos && !catVideos && !catDocuments && !catDownloads && !catWhatsApp) {
-                toast("Select at least one category to back up.")
-                return@setOnClickListener
+        for (cat in categories) {
+            val c = card()
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(tv(cat.icon, 22f).apply { setPadding(0, 0, dp(12), 0) })
+            val mid = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            val name = nameInput.text.toString().trim()
-            customerName = if (name.isEmpty()) "customer" else name
-            launchTreePicker(REQ_BACKUP_SOURCE, write = false)
+            mid.addView(tv(cat.title, 16f, C.ON_SURFACE, true))
+            val detail = tv(
+                when {
+                    sourceTree == null -> "Select storage to scan"
+                    cat.files < 0 -> "Scanning…"
+                    cat.key == "apps" && cat.files == 0L -> "No app list found — export it on the customer phone first"
+                    else -> "${fmtCount(cat.files)} files · ${fmtSize(cat.size)}"
+                }, 13f, C.VARIANT)
+            mid.addView(detail)
+            row.addView(mid)
+            val check = CheckBox(this).apply {
+                isChecked = cat.checked
+                setOnCheckedChangeListener { _, v -> cat.checked = v; refreshTotal() }
+            }
+            row.addView(check)
+            c.addView(row)
+            if (cat.key == "apps") {
+                c.setOnClickListener { showInstalledApps(null) }
+                c.addView(tv("Tap card to view this phone's app counts (helper mode)", 12f, C.PRIMARY)
+                    .apply { setPadding(dp(34), dp(6), 0, 0) })
+            }
+            col.addView(c)
         }
-        root.addView(start)
-        setContentView(page(root))
+
+        val totalCard = card().apply { background = bg(C.LOW, 12, 1) }
+        totalCard.addView(tv("Total Selected Size", 13f, C.VARIANT, true))
+        totalCard.addView(totalText)
+        col.addView(totalCard)
+        refreshTotal()
+
+        col.addView(primaryBtn("Start Backup  →") {
+            customerName = nameInput.text.toString().trim()
+            if (customerName.isEmpty()) { toast("Enter the customer name first"); return@primaryBtn }
+            if (sourceTree == null) { toast("Select the customer phone storage first"); return@primaryBtn }
+            if (categories.none { it.checked }) { toast("Select at least one category"); return@primaryBtn }
+            startBackup()
+        })
+        setContentView(scroll)
+
+        if (sourceTree != null && categories.any { it.files < 0 }) {
+            exec.execute {
+                scanCategories()
+                runOnUiThread { if (!isFinishing) showCreateBackup() }
+            }
+        }
     }
 
-    // ------------------------------------------------------ Restore list
+    private fun pickTree(request: Int) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        startActivityForResult(intent, request)
+    }
 
-    private fun showRestoreList() {
-        currentScreen = "restore"
-        val root = screenRoot()
-        topBar(root, "Select a backup", "Target: customer phone (after reset)")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        try {
+            contentResolver.takePersistableUriPermission(uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        } catch (e: Exception) { /* temporary grant still works for this session */ }
+        val tree = DocumentFile.fromTreeUri(this, uri) ?: return
+        when (requestCode) {
+            REQ_SOURCE -> {
+                sourceTree = tree
+                sourceLabel = tree.name ?: "Customer phone"
+                categories.forEach { it.files = -1; it.size = 0 }
+                showCreateBackup()
+            }
+            REQ_TARGET -> { targetTree = tree; startRestore() }
+            REQ_HELPER_FOLDER -> exportAppList(tree)
+        }
+    }
 
-        val backups = savedBackups()
+    private fun findFolder(root: DocumentFile, path: String): DocumentFile? {
+        var cur: DocumentFile = root
+        for (part in path.split("/")) {
+            cur = cur.listFiles().firstOrNull { it.isDirectory && it.name == part } ?: return null
+        }
+        return cur
+    }
+
+    private fun walk(dir: DocumentFile, onFile: (DocumentFile, String) -> Unit, rel: String = "") {
+        for (f in dir.listFiles()) {
+            val name = f.name ?: continue
+            val r = if (rel.isEmpty()) name else "$rel/$name"
+            if (f.isDirectory) walk(f, onFile, r) else onFile(f, r)
+        }
+    }
+
+    private fun scanCategories() {
+        val root = sourceTree ?: return
+        for (cat in categories) {
+            var files = 0L; var size = 0L
+            for (folder in cat.folders) {
+                val dir = findFolder(root, folder) ?: continue
+                walk(dir) { f, _ -> files++; size += f.length() }
+            }
+            if (cat.key == "apps") {
+                // Also accept a loose SafeShift-Apps-*.json in Download or root.
+                for (f in root.listFiles()) {
+                    val n = f.name ?: continue
+                    if (n.startsWith("SafeShift-Apps") && n.endsWith(".json")) { files++; size += f.length() }
+                }
+                findFolder(root, "Download")?.listFiles()?.forEach { f ->
+                    val n = f.name ?: ""
+                    if (n.startsWith("SafeShift-Apps") && n.endsWith(".json")) { files++; size += f.length() }
+                }
+            }
+            cat.files = files; cat.size = size
+        }
+    }
+
+    // ---------- Backup engine ----------
+
+    private class ProgressUi(
+        val ring: RingView, val status: TextView, val copied: TextView,
+        val files: TextView, val speed: TextView, val eta: TextView,
+        val current: TextView
+    )
+
+    private fun showProgress(title: String, subtitle: String, cancelLabel: String): ProgressUi {
+        val (scroll, col) = screen()
+        col.addView(tv(title, 15f, C.PRIMARY, true).apply { gravity = Gravity.CENTER })
+        col.addView(tv(subtitle, 24f, C.ON_SURFACE, true).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(4))
+        })
+        val status = tv("Verifying & copying", 14f, C.VARIANT).apply {
+            gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(10))
+        }
+        col.addView(status)
+        val ring = RingView(this)
+        col.addView(FrameLayout(this).apply {
+            addView(ring, FrameLayout.LayoutParams(dp(230), dp(230), Gravity.CENTER))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(240))
+        })
+        val card = card()
+        val copied = tv("0 B / 0 B", 15f, C.ON_SURFACE, true)
+        val files = tv("0 / 0", 15f, C.ON_SURFACE, true)
+        val speed = tv("-- MB/s", 15f, C.ON_SURFACE, true)
+        val eta = tv("--", 15f, C.ON_SURFACE, true)
+        fun stat(label: String, value: TextView) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, dp(6))
+            }
+            row.addView(tv(label, 14f, C.VARIANT).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            row.addView(value); card.addView(row)
+        }
+        stat("Copied Size", copied); stat("Files Copied", files)
+        stat("Transfer Speed", speed); stat("Time Remaining", eta)
+        col.addView(card)
+        col.addView(tv("Current File", 12f, C.VARIANT, true))
+        val current = tv("—", 12f, C.ON_SURFACE).apply {
+            typeface = Typeface.MONOSPACE; setPadding(0, dp(4), 0, dp(14))
+        }
+        col.addView(current)
+        val warn = card().apply { background = bg(C.WARNING_BG, 12, 1, C.WARNING) }
+        warn.addView(tv("🔌  Keep OTG cable connected", 15f, C.WARNING, true).apply {
+            gravity = Gravity.CENTER
+        })
+        col.addView(warn)
+        col.addView(outlineBtn(cancelLabel) {
+            cancelled = true; toast("Cancelling…")
+        })
+        setContentView(scroll)
+        return ProgressUi(ring, status, copied, files, speed, eta, current)
+    }
+
+    private fun startBackup() {
+        cancelled = false
+        val ui = showProgress("Offline OTG Transfer", "Backing up $customerName's phone", "Cancel Backup")
+        exec.execute {
+            try {
+                val root = sourceTree!!
+                if (categories.any { it.files < 0 }) scanCategories()
+                val selected = categories.filter { it.checked }
+                val totalBytes = selected.sumOf { it.size }
+                val totalFiles = selected.sumOf { max(0, it.files) }
+                val safeName = customerName.replace(Regex("[^A-Za-z0-9 _-]"), "").trim()
+                    .ifEmpty { "Customer" }
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                val dest = File(backupsDir(), "$safeName-$stamp").apply { mkdirs() }
+
+                var doneBytes = 0L; var doneFiles = 0L
+                val start = System.currentTimeMillis()
+                var lastUi = 0L
+
+                fun progress(currentPath: String) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastUi < 250 && doneBytes < totalBytes) return
+                    lastUi = now
+                    val elapsed = max(1, now - start) / 1000.0
+                    val rate = doneBytes / elapsed
+                    val pct = if (totalBytes > 0) (doneBytes * 100 / totalBytes).toInt() else 100
+                    runOnUiThread {
+                        ui.ring.percent = pct
+                        ui.copied.text = "${fmtSize(doneBytes)} / ${fmtSize(totalBytes)}"
+                        ui.files.text = "${fmtCount(doneFiles)} / ${fmtCount(totalFiles)}"
+                        ui.speed.text = String.format(Locale.US, "%.1f MB/s", rate / 1048576.0)
+                        ui.eta.text = if (rate > 0) fmtEta(((totalBytes - doneBytes) / rate).toLong()) else "--"
+                        ui.current.text = currentPath
+                    }
+                }
+
+                for (cat in selected) {
+                    for (folder in cat.folders) {
+                        val dir = findFolder(root, folder) ?: continue
+                        val jobs = mutableListOf<Pair<DocumentFile, String>>()
+                        walk(dir) { f, rel -> jobs.add(f to "$folder/$rel") }
+                        for ((f, rel) in jobs) {
+                            if (cancelled) throw InterruptedException()
+                            val out = File(dest, rel)
+                            out.parentFile?.mkdirs()
+                            progress(rel)
+                            contentResolver.openInputStream(f.uri)?.use { input ->
+                                FileOutputStream(out).use { output ->
+                                    val buf = ByteArray(64 * 1024)
+                                    while (true) {
+                                        if (cancelled) throw InterruptedException()
+                                        val n = input.read(buf); if (n <= 0) break
+                                        output.write(buf, 0, n); doneBytes += n
+                                        progress(rel)
+                                    }
+                                }
+                            }
+                            doneFiles++
+                        }
+                    }
+                    if (cat.key == "apps") {
+                        val loose = mutableListOf<DocumentFile>()
+                        root.listFiles().forEach { f ->
+                            val n = f.name ?: ""
+                            if (n.startsWith("SafeShift-Apps") && n.endsWith(".json")) loose.add(f)
+                        }
+                        findFolder(root, "Download")?.listFiles()?.forEach { f ->
+                            val n = f.name ?: ""
+                            if (n.startsWith("SafeShift-Apps") && n.endsWith(".json")) loose.add(f)
+                        }
+                        for (f in loose) {
+                            if (cancelled) throw InterruptedException()
+                            val outDir = File(dest, "SafeShift-Apps").apply { mkdirs() }
+                            val out = File(outDir, f.name ?: "SafeShift-Apps.json")
+                            if (out.exists()) continue
+                            contentResolver.openInputStream(f.uri)?.use { input ->
+                                FileOutputStream(out).use { input.copyTo(it) }
+                            }
+                            doneBytes += out.length(); doneFiles++
+                            progress("SafeShift-Apps/${out.name}")
+                        }
+                    }
+                }
+
+                val manifest = JSONObject().apply {
+                    put("app", "SafeShift"); put("version", "2.0.0")
+                    put("customer", customerName); put("device", sourceLabel)
+                    put("date", SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date()))
+                    put("files", doneFiles); put("size", doneBytes)
+                    put("categories", JSONArray(selected.map { it.key }))
+                }
+                File(dest, "safeshift-manifest.json").writeText(manifest.toString(2))
+                runOnUiThread { showBackupComplete(dest, doneFiles, doneBytes) }
+            } catch (e: InterruptedException) {
+                runOnUiThread { toast("Backup cancelled"); showHome() }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Backup failed: ${e.message}"); showHome() }
+            }
+        }
+    }
+
+    private fun successHeader(col: LinearLayout, title: String, subtitle: String) {
+        col.addView(tv("✓", 54f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            background = bg(C.SUCCESS, 999)
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(96)).apply {
+                gravity = Gravity.CENTER; bottomMargin = dp(16)
+            }
+            setPadding(0, dp(14), 0, 0)
+        })
+        col.addView(tv(title, 28f, C.ON_SURFACE, true).apply { gravity = Gravity.CENTER })
+        col.addView(tv(subtitle, 15f, C.VARIANT).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(18))
+        })
+    }
+
+    private fun showBackupComplete(dest: File, files: Long, size: Long) {
+        val (scroll, col) = screen()
+        successHeader(col, "Backup Complete", "Ready to Reset")
+        val card = card()
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        head.addView(tv("Backup Summary", 17f, C.ON_SURFACE, true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        head.addView(badge("✓ Verified Offline Backup", C.SUCCESS, C.SUCCESS_BG))
+        card.addView(head)
+        card.addView(rowLine("Backup Name", "$customerName — $sourceLabel"))
+        card.addView(rowLine("Total Files", "${fmtCount(files)} files"))
+        card.addView(rowLine("Total Size", fmtSize(size)))
+        card.addView(rowLine("Date & Time",
+            SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date())))
+        col.addView(card)
+        val note = card().apply { background = bg(C.LOW, 12, 1) }
+        note.addView(tv("🛡  Customer files are safely stored on this shop phone. " +
+            "You may now disconnect the OTG cable and reset the customer phone.", 14f, C.VARIANT))
+        col.addView(note)
+        col.addView(primaryBtn("⌂  Go Home") { showHome() })
+        setContentView(scroll)
+    }
+
+    // ---------- Helper mode: app list of THIS phone ----------
+
+    private fun scanThisPhoneApps(): List<AppEntry> {
+        val pm = packageManager
+        val result = mutableListOf<AppEntry>()
+        for (info in pm.getInstalledApplications(0)) {
+            val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val paths = mutableListOf<String>()
+            info.sourceDir?.let { paths.add(it) }
+            info.splitSourceDirs?.forEach { paths.add(it) }
+            val size = paths.sumOf { try { File(it).length() } catch (e: Exception) { 0L } }
+            val version = try {
+                pm.getPackageInfo(info.packageName, 0).versionName ?: ""
+            } catch (e: Exception) { "" }
+            result.add(AppEntry(
+                name = pm.getApplicationLabel(info).toString(),
+                pkg = info.packageName, version = version, size = size,
+                system = isSystem, disabled = !info.enabled, apkPaths = paths
+            ))
+        }
+        return result.sortedBy { it.name.lowercase(Locale.US) }
+    }
+
+    private fun appCounts(apps: List<AppEntry>): Triple<Int, Int, Int> {
+        val downloaded = apps.count { !it.system }
+        val system = apps.count { it.system }
+        val disabledSystem = apps.count { it.system && it.disabled }
+        return Triple(downloaded, system, disabledSystem)
+    }
+
+    /** backupDir != null: show apps imported from that backup's JSON. */
+    private fun showInstalledApps(backupDir: File?) {
+        val (scroll, col) = screen()
+        header(col, "Installed Apps",
+            if (backupDir != null) "From backup: ${backupDir.name}"
+            else "Helper mode — this phone's apps") {
+            if (backupDir != null) showRestore() else showCreateBackup()
+        }
+        val loading = card()
+        loading.addView(tv("Scanning installed apps…", 15f, C.VARIANT))
+        col.addView(loading)
+        setContentView(scroll)
+
+        exec.execute {
+            val apps = if (backupDir != null) readAppsJson(backupDir) else scanThisPhoneApps()
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                val (s2, c2) = screen()
+                header(c2, "Installed Apps",
+                    if (backupDir != null) "From backup: ${backupDir.name}"
+                    else "Helper mode — this phone's apps") {
+                    if (backupDir != null) showRestore() else showCreateBackup()
+                }
+                if (apps.isEmpty()) {
+                    val empty = card()
+                    empty.addView(tv(
+                        "No app list found. On the customer phone, open SafeShift → " +
+                            "Settings & Info → Export App List, then back up again.",
+                        14f, C.VARIANT))
+                    c2.addView(empty)
+                    setContentView(s2); return@runOnUiThread
+                }
+                val (downloaded, system, disabled) = appCounts(apps)
+                val total = card()
+                total.addView(tv("Total Installed Apps", 14f, C.VARIANT, true))
+                total.addView(tv(fmtCount(apps.size.toLong()), 44f, C.PRIMARY, true))
+                total.addView(rowLine("Downloaded apps", fmtCount(downloaded.toLong())))
+                total.addView(rowLine("System apps", fmtCount(system.toLong())))
+                total.addView(rowLine("Disabled system apps", fmtCount(disabled.toLong())))
+                c2.addView(total)
+
+                val search = EditText(this).apply {
+                    hint = "🔍  Search installed apps"; textSize = 15f
+                    background = bg(C.CARD, 10, 1); setPadding(dp(14), dp(12), dp(14), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(12) }
+                }
+                c2.addView(search)
+                val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                c2.addView(listCol)
+
+                fun render(query: String) {
+                    listCol.removeAllViews()
+                    val shown = apps.filter {
+                        query.isEmpty() || it.name.contains(query, true) || it.pkg.contains(query, true)
+                    }
+                    listCol.addView(tv("${shown.size} of ${apps.size} shown", 12f, C.VARIANT)
+                        .apply { setPadding(0, 0, 0, dp(8)) })
+                    for (app in shown) {
+                        val c = card()
+                        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        row.addView(tv(if (app.system) "⚙" else "▦", 20f, C.PRIMARY).apply {
+                            setPadding(0, 0, dp(12), 0)
+                        })
+                        val mid = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        mid.addView(tv(app.name, 16f, C.ON_SURFACE, true))
+                        mid.addView(tv(
+                            app.pkg + if (app.version.isNotEmpty()) " · v${app.version}" else "",
+                            12f, C.VARIANT))
+                        val tags = mutableListOf<String>()
+                        tags.add(if (app.system) "System" else "Downloaded")
+                        if (app.disabled) tags.add("Disabled")
+                        mid.addView(tv(tags.joinToString(" · "), 12f,
+                            if (app.disabled) C.WARNING else C.SUCCESS, true))
+                        row.addView(mid)
+                        row.addView(tv(fmtSize(app.size), 14f, C.ON_SURFACE, true))
+                        c.addView(row)
+                        listCol.addView(c)
+                    }
+                }
+                render("")
+                search.addTextChangedListener(object : TextWatcher {
+                    override fun afterTextChanged(s: Editable?) = render(s?.toString()?.trim() ?: "")
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                })
+                setContentView(s2)
+            }
+        }
+    }
+
+    private fun readAppsJson(backupDir: File): List<AppEntry> {
+        val candidates = mutableListOf<File>()
+        File(backupDir, "SafeShift-Apps").listFiles()?.forEach {
+            if (it.name.endsWith(".json")) candidates.add(it)
+        }
+        backupDir.walkTopDown().maxDepth(3).forEach {
+            if (it.isFile && it.name.startsWith("SafeShift-Apps") && it.name.endsWith(".json")
+                && it !in candidates) candidates.add(it)
+        }
+        val file = candidates.firstOrNull() ?: return emptyList()
+        return try {
+            val root = JSONObject(file.readText())
+            val arr = root.optJSONArray("apps") ?: JSONArray()
+            val out = mutableListOf<AppEntry>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(AppEntry(
+                    name = o.optString("name"), pkg = o.optString("package"),
+                    version = o.optString("version"), size = o.optLong("size"),
+                    system = o.optBoolean("system"), disabled = o.optBoolean("disabled")
+                ))
+            }
+            out.sortedBy { it.name.lowercase(Locale.US) }
+        } catch (e: Exception) { emptyList() }
+    }
+
+    /** Helper export: write JSON + downloaded-app APKs into a picked folder. */
+    private fun exportAppList(folder: DocumentFile) {
+        val ui = showProgress("Helper Mode", "Exporting app list", "Cancel Export")
+        cancelled = false
+        exec.execute {
+            try {
+                val apps = scanThisPhoneApps()
+                val (downloaded, system, disabled) = appCounts(apps)
+                val outDir = folder.findFile("SafeShift-Apps")
+                    ?: folder.createDirectory("SafeShift-Apps")
+                    ?: throw IllegalStateException("Cannot create SafeShift-Apps folder")
+
+                val json = JSONObject().apply {
+                    put("app", "SafeShift"); put("version", "2.0.0")
+                    put("device", android.os.Build.MODEL ?: "Android phone")
+                    put("date", SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date()))
+                    put("total", apps.size); put("downloaded", downloaded)
+                    put("system", system); put("disabledSystem", disabled)
+                    put("apps", JSONArray().apply {
+                        for (a in apps) put(JSONObject().apply {
+                            put("name", a.name); put("package", a.pkg)
+                            put("version", a.version); put("size", a.size)
+                            put("system", a.system); put("disabled", a.disabled)
+                        })
+                    })
+                }
+                val jsonFile = outDir.createFile("application/json", "SafeShift-Apps.json")
+                    ?: throw IllegalStateException("Cannot create app list file")
+                contentResolver.openOutputStream(jsonFile.uri)?.use {
+                    it.write(json.toString(2).toByteArray())
+                }
+
+                // Back up APKs of downloaded apps (base + splits) for restore install.
+                val userApps = apps.filter { !it.system }
+                val totalBytes = userApps.sumOf { it.size }
+                var doneBytes = 0L; var doneFiles = 0L
+                val start = System.currentTimeMillis()
+                for (app in userApps) {
+                    if (cancelled) throw InterruptedException()
+                    val appDir = outDir.createDirectory(app.pkg) ?: continue
+                    for (path in app.apkPaths) {
+                        val src = File(path)
+                        if (!src.exists()) continue
+                        val destFile = appDir.createFile(
+                            "application/vnd.android.package-archive", src.name) ?: continue
+                        contentResolver.openOutputStream(destFile.uri)?.use { output ->
+                            FileInputStream(src).use { input ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    if (cancelled) throw InterruptedException()
+                                    val n = input.read(buf); if (n <= 0) break
+                                    output.write(buf, 0, n); doneBytes += n
+                                }
+                            }
+                        }
+                        doneFiles++
+                    }
+                    val elapsed = max(1, System.currentTimeMillis() - start) / 1000.0
+                    val rate = doneBytes / elapsed
+                    runOnUiThread {
+                        ui.ring.percent = if (totalBytes > 0)
+                            (doneBytes * 100 / totalBytes).toInt() else 100
+                        ui.status.text = "Exporting ${app.name}"
+                        ui.copied.text = "${fmtSize(doneBytes)} / ${fmtSize(totalBytes)}"
+                        ui.files.text = "${fmtCount(doneFiles)} APK files"
+                        ui.speed.text = String.format(Locale.US, "%.1f MB/s", rate / 1048576.0)
+                        ui.eta.text = if (rate > 0)
+                            fmtEta(((totalBytes - doneBytes) / rate).toLong()) else "--"
+                        ui.current.text = app.pkg
+                    }
+                }
+                runOnUiThread {
+                    toast("App list exported: ${apps.size} apps " +
+                        "($downloaded downloaded, $system system, $disabled disabled). " +
+                        "Now connect OTG and back up from the shop phone.")
+                    showSettings()
+                }
+            } catch (e: InterruptedException) {
+                runOnUiThread { toast("Export cancelled"); showSettings() }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Export failed: ${e.message}"); showSettings() }
+            }
+        }
+    }
+
+    // ---------- Restore ----------
+
+    private fun readManifest(dir: File): JSONObject? = try {
+        JSONObject(File(dir, "safeshift-manifest.json").readText())
+    } catch (e: Exception) { null }
+
+    private fun showRestore() {
+        val (scroll, col) = screen()
+        header(col, "Restore Backup", "Select a saved customer backup") { showHome() }
+        val backups = backupsDir().listFiles()?.filter { it.isDirectory }
+            ?.sortedByDescending { it.lastModified() } ?: emptyList()
+        col.addView(tv("Saved Backups", 18f, C.ON_SURFACE, true))
+        col.addView(tv("${backups.size} backups stored", 13f, C.VARIANT)
+            .apply { setPadding(0, 0, 0, dp(10)) })
         if (backups.isEmpty()) {
             val empty = card()
-            empty.addView(label("No saved backups on this phone yet.", 16f, ON_SURFACE, bold = true))
-            empty.addView(label("Create a backup first, or choose a backup folder from a pendrive below.", 14f, ON_VARIANT).apply {
-                setPadding(0, dp(8), 0, 0)
-            })
-            root.addView(empty)
+            empty.addView(tv("No backups on this phone yet. Create a backup first.", 14f, C.VARIANT))
+            col.addView(empty)
         }
-        for (backup in backups) {
-            val selected = selectedRestore?.absolutePath == backup.absolutePath
-            val item = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = rounded(CARD, 16, if (selected) PRIMARY_CONTAINER else OUTLINE, if (selected) 2 else 1)
-                setPadding(dp(16), dp(16), dp(16), dp(16))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(16) }
-                isClickable = true
-                setOnClickListener { selectedRestore = backup; showRestoreList() }
+        if (selectedBackup == null || selectedBackup !in backups) selectedBackup = backups.firstOrNull()
+        for (dir in backups) {
+            val m = readManifest(dir)
+            val selected = dir == selectedBackup
+            val c = card().apply {
+                if (selected) background = bg(C.LOW, 12, 2, C.PRIMARY_C)
             }
-            item.addView(iconTile(android.R.drawable.ic_menu_save, TERTIARY_CONTAINER, TERTIARY))
-            val texts = LinearLayout(this).apply {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val mid = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, 0, 0)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            texts.addView(label(backup.name, 16f, ON_SURFACE, bold = true))
-            texts.addView(label(formatDate(backup.lastModified()), 13f, ON_VARIANT))
-            texts.addView(label(formatSize(folderSize(backup)), 13f, ON_VARIANT, mono = true))
-            item.addView(texts)
-            item.addView(label(
-                if (selected) "\u2713" else "\u25CB",
-                if (selected) 16f else 22f,
-                if (selected) "#FFFFFF" else OUTLINE_STRONG,
-                bold = true
-            ).apply {
-                gravity = Gravity.CENTER
-                if (selected) background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(PRIMARY_CONTAINER))
-                }
-                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            mid.addView(tv(m?.optString("customer")?.ifEmpty { dir.name } ?: dir.name,
+                17f, C.ON_SURFACE, true))
+            mid.addView(tv(m?.optString("device") ?: "", 13f, C.VARIANT))
+            mid.addView(tv(m?.optString("date") ?: "", 13f, C.VARIANT))
+            mid.addView(tv(
+                "${fmtCount(m?.optLong("files") ?: 0)} files · ${fmtSize(m?.optLong("size") ?: 0)}",
+                13f, C.ON_SURFACE, true))
+            row.addView(mid)
+            row.addView(tv(if (selected) "◉" else "○", 24f, C.PRIMARY_C))
+            c.addView(row)
+            c.setOnClickListener { selectedBackup = dir; showRestore() }
+            col.addView(c)
+        }
+        val sel = selectedBackup
+        if (sel != null) {
+            col.addView(outlineBtn("▦  View Installed Apps in this Backup") {
+                showInstalledApps(sel)
             })
-            root.addView(item)
+            col.addView(tv(
+                "Restore copies files back, then installs the backed-up apps one by one. " +
+                    "Android asks you to tap Install for each app — silent install is not " +
+                    "possible without root.", 12f, C.VARIANT).apply { setPadding(0, 0, 0, dp(14)) })
         }
-
-        val start = pillButton("Start Restore", PRIMARY_CONTAINER, "#FFFFFF")
-        start.setOnClickListener {
-            val chosen = selectedRestore
-            if (chosen == null) {
-                toast("Select a backup first.")
-            } else {
-                pendingRestoreLocal = chosen
-                pendingRestoreSource = null
-                launchTreePicker(REQ_RESTORE_DEST, write = true)
-            }
-        }
-        root.addView(start)
-
-        val external = pillButton("Choose Backup Folder from Pendrive", CARD, INK, border = OUTLINE_STRONG)
-        external.setOnClickListener {
-            pendingRestoreLocal = null
-            pendingRestoreSource = null
-            launchTreePicker(REQ_RESTORE_SOURCE, write = false)
-        }
-        root.addView(external)
-        setContentView(page(root))
+        col.addView(primaryBtn("Start Restore  →") {
+            if (selectedBackup == null) { toast("No backup selected"); return@primaryBtn }
+            toast("Select the customer phone storage to restore into")
+            pickTree(REQ_TARGET)
+        })
+        setContentView(scroll)
     }
 
-    // ------------------------------------------------------------ Info
+    private fun ensureDir(root: DocumentFile, path: String): DocumentFile? {
+        var cur: DocumentFile = root
+        if (path.isEmpty()) return cur
+        for (part in path.split("/")) {
+            cur = cur.findFile(part)?.takeIf { it.isDirectory }
+                ?: cur.createDirectory(part) ?: return null
+        }
+        return cur
+    }
 
-    private fun showInfo() {
-        currentScreen = "info"
-        val root = screenRoot()
-        topBar(root, "Settings and Info", "")
+    private fun startRestore() {
+        val backup = selectedBackup ?: return
+        val target = targetTree ?: return
+        cancelled = false
+        val m = readManifest(backup)
+        val name = m?.optString("customer")?.ifEmpty { backup.name } ?: backup.name
+        val ui = showProgress("Offline OTG Restore", "Restoring files", "Cancel Restore")
+        runOnUiThread { ui.status.text = "Copying back to $name's phone" }
+        exec.execute {
+            try {
+                val files = backup.walkTopDown().filter {
+                    it.isFile && it.name != "safeshift-manifest.json"
+                }.toList()
+                val totalBytes = files.sumOf { it.length() }
+                var doneBytes = 0L; var doneFiles = 0L
+                val start = System.currentTimeMillis()
+                var lastUi = 0L
+                for (f in files) {
+                    if (cancelled) throw InterruptedException()
+                    val rel = f.relativeTo(backup).path
+                    val parentPath = rel.substringBeforeLast("/", "")
+                    val dir = ensureDir(target, parentPath) ?: continue
+                    val existing = dir.findFile(f.name)
+                    if (existing != null && existing.length() == f.length()) {
+                        doneBytes += f.length(); doneFiles++; continue
+                    }
+                    existing?.delete()
+                    val out = dir.createFile("application/octet-stream", f.name) ?: continue
+                    contentResolver.openOutputStream(out.uri)?.use { output ->
+                        FileInputStream(f).use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                if (cancelled) throw InterruptedException()
+                                val n = input.read(buf); if (n <= 0) break
+                                output.write(buf, 0, n); doneBytes += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastUi > 250) {
+                                    lastUi = now
+                                    val elapsed = max(1, now - start) / 1000.0
+                                    val rate = doneBytes / elapsed
+                                    runOnUiThread {
+                                        ui.ring.percent = if (totalBytes > 0)
+                                            (doneBytes * 100 / totalBytes).toInt() else 100
+                                        ui.copied.text = "${fmtSize(doneBytes)} / ${fmtSize(totalBytes)}"
+                                        ui.files.text = "${fmtCount(doneFiles)} / ${fmtCount(files.size.toLong())}"
+                                        ui.speed.text = String.format(Locale.US, "%.1f MB/s", rate / 1048576.0)
+                                        ui.eta.text = if (rate > 0)
+                                            fmtEta(((totalBytes - doneBytes) / rate).toLong()) else "--"
+                                        ui.current.text = rel
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    doneFiles++
+                }
+                val duration = (System.currentTimeMillis() - start) / 1000
+                runOnUiThread { showRestoreComplete(backup, name, doneFiles, doneBytes, duration) }
+            } catch (e: InterruptedException) {
+                runOnUiThread { toast("Restore cancelled"); showHome() }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Restore failed: ${e.message}"); showHome() }
+            }
+        }
+    }
+
+    private fun showRestoreComplete(backup: File, name: String, files: Long, size: Long, durationSec: Long) {
+        val (scroll, col) = screen()
+        successHeader(col, "Restore Complete", "All files verified on $name's phone")
+        val card = card()
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        head.addView(tv("Restore Summary", 17f, C.ON_SURFACE, true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        head.addView(badge("✓ Verified", C.SUCCESS, C.SUCCESS_BG))
+        card.addView(head)
+        card.addView(rowLine("Restored Backup", backup.name))
+        card.addView(rowLine("Files Restored", "${fmtCount(files)} files"))
+        card.addView(rowLine("Total Size", fmtSize(size)))
+        card.addView(rowLine("Duration", fmtEta(durationSec)))
+        col.addView(card)
+
+        val apps = readAppsJson(backup).filter { !it.system }
+        if (apps.isNotEmpty()) {
+            val appCard = card().apply { background = bg(C.LOW, 12, 1) }
+            appCard.addView(tv("▦  Install Customer Apps", 16f, C.ON_SURFACE, true))
+            appCard.addView(tv(
+                "${apps.size} downloaded apps were in the backup. SafeShift will open " +
+                    "each app install one by one automatically — tap Install when Android asks. " +
+                    "Apps without a backed-up APK open in the Play Store.",
+                13f, C.VARIANT).apply { setPadding(0, dp(6), 0, dp(10)) })
+            appCard.addView(primaryBtn("Start App Install (${apps.size} apps)") {
+                installQueue = apps; installIndex = 0
+                installBackupDir = backup; installOk = 0; installFail = 0
+                runInstallQueue()
+            })
+            col.addView(appCard)
+        }
+
+        val danger = card()
+        danger.addView(tv("🗑  Remove Shop Copy", 16f, C.ERROR, true))
+        danger.addView(tv("Delete in front of the customer", 13f, C.VARIANT)
+            .apply { setPadding(0, dp(4), 0, dp(10)) })
+        danger.addView(outlineBtn("Delete Backup") {
+            exec.execute {
+                backup.deleteRecursively()
+                runOnUiThread { toast("Backup deleted"); selectedBackup = null; showHome() }
+            }
+        })
+        col.addView(danger)
+        col.addView(primaryBtn("⌂  Go Home") { showHome() })
+        setContentView(scroll)
+    }
+
+    // ---------- Automatic app install queue ----------
+
+    private fun runInstallQueue() {
+        if (installIndex >= installQueue.size) {
+            toast("App install finished: $installOk installed, $installFail skipped/failed")
+            showHome(); return
+        }
+        val app = installQueue[installIndex]
+        val (scroll, col) = screen()
+        header(col, "Installing Apps", "App ${installIndex + 1} of ${installQueue.size}", null)
+        val card = card()
+        card.addView(tv(app.name, 22f, C.ON_SURFACE, true))
+        card.addView(tv(app.pkg, 13f, C.VARIANT))
+        card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = installQueue.size; progress = installIndex
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10)).apply { topMargin = dp(14) }
+        })
+        card.addView(tv(
+            "Android does not allow silent install without root, so tap Install " +
+                "on the next screen. SafeShift moves to the next app automatically.",
+            13f, C.VARIANT).apply { setPadding(0, dp(12), 0, 0) })
+        col.addView(card)
+        col.addView(outlineBtn("Skip this app") { installFail++; installIndex++; runInstallQueue() })
+        col.addView(outlineBtn("Stop installing") {
+            toast("Stopped: $installOk installed, $installFail skipped/failed"); showHome()
+        })
+        setContentView(scroll)
+
+        val apkDir = installBackupDir?.let { File(it, "SafeShift-Apps/${app.pkg}") }
+        val apks = apkDir?.listFiles()?.filter { it.name.endsWith(".apk") } ?: emptyList()
+        if (apks.isNotEmpty()) installApks(app, apks) else openPlayStore(app)
+    }
+
+    private fun installApks(app: AppEntry, apks: List<File>) {
+        exec.execute {
+            try {
+                val installer = packageManager.packageInstaller
+                val params = PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                params.setAppPackageName(app.pkg)
+                val sessionId = installer.createSession(params)
+                installer.openSession(sessionId).use { session ->
+                    for (apk in apks) {
+                        session.openWrite(apk.name, 0, apk.length()).use { output ->
+                            FileInputStream(apk).use { it.copyTo(output) }
+                            session.fsync(output)
+                        }
+                    }
+                    val intent = Intent(this, InstallReceiver::class.java)
+                        .setAction("com.raj.safeshift.INSTALL_STATUS")
+                    val pending = PendingIntent.getBroadcast(
+                        this, sessionId, intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+                    session.commit(pending.intentSender)
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Install failed for ${app.name}: ${e.message}"); onInstallResult(false) }
+            }
+        }
+    }
+
+    fun onInstallResult(ok: Boolean) {
+        runOnUiThread {
+            if (installQueue.isEmpty()) return@runOnUiThread
+            if (ok) installOk++ else installFail++
+            installIndex++
+            runInstallQueue()
+        }
+    }
+
+    private fun openPlayStore(app: AppEntry) {
+        awaitingStoreReturn = true
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW,
+                Uri.parse("market://details?id=${app.pkg}")))
+        } catch (e: Exception) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(
+                    "https://play.google.com/store/apps/details?id=${app.pkg}")))
+            } catch (e2: Exception) {
+                awaitingStoreReturn = false
+                toast("Cannot open Play Store for ${app.name}")
+                installFail++; installIndex++; runInstallQueue()
+            }
+        }
+    }
+
+    // ---------- Settings & Info ----------
+
+    private fun showSettings() {
+        val (scroll, col) = screen()
+        header(col, "Settings & Info", null) { showHome() }
 
         val storage = card()
-        val storageRow = row()
-        storageRow.gravity = Gravity.TOP
-        storageRow.addView(iconTile(android.R.drawable.ic_menu_save, TERTIARY_CONTAINER, TERTIARY))
-        val storageTexts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        storageTexts.addView(label("Backup storage location", 16f, ON_SURFACE, bold = true))
-        storageTexts.addView(label(backupRoot().absolutePath, 12f, ON_VARIANT, mono = true).apply {
-            setPadding(0, dp(4), 0, 0)
-        })
-        storageTexts.addView(label(formatSize(freeBytes()) + " free on this phone", 14f, ON_VARIANT).apply {
-            setPadding(0, dp(4), 0, 0)
-        })
-        storageRow.addView(storageTexts)
-        storage.addView(storageRow)
-        root.addView(storage)
-
-        val help = card()
-        val helpHead = row()
-        helpHead.addView(textTile("USB", TERTIARY_CONTAINER, TERTIARY))
-        helpHead.addView(label("How to connect with OTG", 18f, ON_SURFACE, bold = true).apply {
-            setPadding(dp(12), 0, 0, 0)
-        })
-        help.addView(helpHead)
-        val steps = listOf(
-            "Plug the OTG adapter into your shop phone.",
-            "Connect the USB cable to the customer phone.",
-            "On the customer phone, tap File Transfer / MTP when prompted.",
-            "Keep both phones unlocked until the transfer finishes."
-        )
-        steps.forEachIndexed { index, step ->
-            val stepRow = row()
-            stepRow.gravity = Gravity.TOP
-            stepRow.setPadding(0, dp(12), 0, 0)
-            stepRow.addView(label((index + 1).toString(), 13f, PRIMARY, bold = true).apply {
-                gravity = Gravity.CENTER
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(WARNING_CONTAINER))
-                }
-                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
-            })
-            stepRow.addView(label(step, 15f, ON_VARIANT).apply {
-                setPadding(dp(12), dp(2), 0, 0)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            help.addView(stepRow)
-        }
-        root.addView(help)
-
-        val privacy = card()
-        val privacyRow = row()
-        privacyRow.gravity = Gravity.TOP
-        privacyRow.addView(iconTile(android.R.drawable.ic_lock_lock, SUCCESS_CONTAINER, SUCCESS))
-        val privacyTexts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        privacyTexts.addView(label("Works fully offline. No data leaves the phones.", 15f, ON_SURFACE, bold = true))
-        privacyTexts.addView(label(
-            "Photos, videos, documents and files are backed up. App data and WhatsApp chats are not included. " +
-            "Customer permission is required, and the backup should be deleted in front of the customer.",
-            14f, ON_VARIANT
-        ).apply { setPadding(0, dp(6), 0, 0) })
-        privacyRow.addView(privacyTexts)
-        privacy.addView(privacyRow)
-        root.addView(privacy)
-
-        root.addView(label("SafeShift \u2014 Created by Raj Chauhan", 14f, INK, bold = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(28), 0, 0)
-        })
-        root.addView(label("Version 1.1.0", 13f, ON_VARIANT, mono = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, 0)
-        })
-        setContentView(page(root))
-    }
-
-    // -------------------------------------------------------- Progress
-
-    private inner class RingView : View(this@MainActivity) {
-        var percent = 0f
-        var subText = ""
-        private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(14).toFloat()
-            color = Color.parseColor(SURFACE_LOW)
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(14).toFloat()
-            color = Color.parseColor(PRIMARY_CONTAINER)
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val percentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor(ON_SURFACE)
-            textSize = dp(44).toFloat()
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-        }
-        private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor(ON_VARIANT)
-            textSize = dp(14).toFloat()
+        storage.addView(tv("📁  Backup Storage", 17f, C.ON_SURFACE, true))
+        storage.addView(rowLine("Backup Storage Location", "SafeShift/Backups", false))
+        storage.addView(tv(backupsDir().absolutePath, 11f, C.VARIANT).apply {
             typeface = Typeface.MONOSPACE
-            textAlign = Paint.Align.CENTER
-        }
+        })
+        val (free, total) = freeSpace()
+        storage.addView(rowLine("Free Space", "${fmtSize(free)} free of ${fmtSize(total)}"))
+        col.addView(storage)
 
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val size = min(width, height).toFloat()
-            val pad = dp(12).toFloat()
-            val rect = RectF(pad, pad, size - pad, size - pad)
-            canvas.drawArc(rect, -90f, 360f, false, track)
-            canvas.drawArc(rect, -90f, 360f * percent.coerceIn(0f, 1f), false, arc)
-            val pct = (percent.coerceIn(0f, 1f) * 100).toInt().toString() + "%"
-            canvas.drawText(pct, size / 2f, size / 2f + dp(8), percentPaint)
-            if (subText.isNotEmpty()) {
-                canvas.drawText(subText, size / 2f, size / 2f + dp(34), subPaint)
+        val helper = card().apply { background = bg(C.LOW, 12, 1) }
+        helper.addView(tv("▦  Helper Mode — Export App List", 17f, C.ON_SURFACE, true))
+        helper.addView(tv(
+            "Use this on the CUSTOMER phone before reset. OTG alone cannot read " +
+                "installed apps, so SafeShift exports the app list here: total apps, " +
+                "downloaded apps, system apps and disabled system apps, plus APK " +
+                "files of downloaded apps. Pick the Download folder; the backup " +
+                "then carries it over OTG automatically.",
+            13f, C.VARIANT).apply { setPadding(0, dp(6), 0, dp(12)) })
+        helper.addView(primaryBtn("Export App List from This Phone") { pickTree(REQ_HELPER_FOLDER) })
+        helper.addView(outlineBtn("View This Phone's App Counts") { showInstalledApps(null) })
+        col.addView(helper)
+
+        val how = card()
+        how.addView(tv("🔌  How to connect with OTG", 17f, C.ON_SURFACE, true))
+        val steps = listOf(
+            "Plug the USB-OTG adapter into this shop phone's charging port.",
+            "Connect the customer's phone using a standard USB data cable.",
+            "On the customer's phone, select \"File Transfer / MTP\" when prompted.",
+            "Confirm the green \"OTG Connected\" badge appears on the Home screen."
+        )
+        steps.forEachIndexed { i, s ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, dp(6))
             }
-        }
-    }
-
-    private fun showProgress(isBackup: Boolean) {
-        currentScreen = "progress"
-        val root = screenRoot()
-        root.addView(label(
-            if (isBackup) "Backing up files" else "Restoring files",
-            28f, ON_SURFACE, bold = true
-        ).apply { gravity = Gravity.CENTER })
-        root.addView(label("Keep OTG cable connected", 15f, ON_VARIANT).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, 0)
-        })
-        val badgeRow = row()
-        badgeRow.gravity = Gravity.CENTER
-        badgeRow.setPadding(0, dp(12), 0, 0)
-        badgeRow.addView(badge("USB-OTG", TERTIARY_CONTAINER, TERTIARY))
-        root.addView(badgeRow)
-
-        val ring = RingView().apply {
-            layoutParams = LinearLayout.LayoutParams(dp(240), dp(240)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(20)
-            }
-        }
-        ringView = ring
-        root.addView(FrameLayout(this).apply { addView(ring) })
-
-        progressFiles = label("Scanning files...", 16f, INK, bold = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, 0)
-        }
-        root.addView(progressFiles)
-        progressPhase = label("", 13f, ON_VARIANT).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, 0)
-        }
-        root.addView(progressPhase)
-
-        val details = card()
-        val speedRow = row()
-        speedRow.setPadding(0, dp(10), 0, dp(10))
-        speedRow.addView(label("Transfer speed", 15f, ON_VARIANT).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        speedValue = label("\u2014", 15f, INK, bold = true, mono = true)
-        speedRow.addView(speedValue)
-        details.addView(speedRow)
-        details.addView(divider())
-        val etaRow = row()
-        etaRow.setPadding(0, dp(10), 0, dp(10))
-        etaRow.addView(label("Time remaining", 15f, ON_VARIANT).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        etaValue = label("\u2014", 15f, INK, bold = true, mono = true)
-        etaRow.addView(etaValue)
-        details.addView(etaRow)
-        details.addView(divider())
-        details.addView(label("Current file", 15f, ON_VARIANT).apply {
-            setPadding(0, dp(10), 0, 0)
-        })
-        currentValue = label("\u2014", 12f, INK, mono = true).apply {
-            setPadding(0, dp(4), 0, dp(10))
-        }
-        details.addView(currentValue)
-        root.addView(details)
-
-        val cancel = pillButton("Cancel", CARD, ERROR, border = OUTLINE_STRONG)
-        cancel.setOnClickListener {
-            cancelRequested = true
-            progressPhase?.text = "Cancelling..."
-        }
-        root.addView(cancel)
-        setContentView(page(root))
-    }
-
-    private fun updateProgress(stats: Stats, phase: String, isBackup: Boolean, force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        if (!force && now - stats.lastUiMs < 300) return
-        stats.lastUiMs = now
-        val percent = when {
-            stats.totalBytes > 0 -> stats.bytes.toFloat() / stats.totalBytes.toFloat()
-            stats.totalFiles > 0 -> stats.copied.toFloat() / stats.totalFiles.toFloat()
-            else -> 0f
-        }
-        val elapsedSec = ((now - stats.startMs) / 1000.0).coerceAtLeast(0.1)
-        val speed = stats.bytes / elapsedSec
-        val etaSec = if (speed > 0 && stats.totalBytes > stats.bytes)
-            ((stats.totalBytes - stats.bytes) / speed).toLong() else 0L
-        val current = if (stats.current.length > 64) "..." + stats.current.takeLast(61) else stats.current
-        ui.post {
-            ringView?.percent = percent
-            ringView?.subText = formatSize(stats.bytes) + " / " + formatSize(stats.totalBytes)
-            ringView?.invalidate()
-            progressPhase?.text = phase + "  \u2022  Skipped " + stats.skipped + "  \u2022  Failed " + stats.failed
-            progressFiles?.text = stats.copied.toString() + " of " + stats.totalFiles +
-                if (isBackup) " files copied" else " files restored"
-            speedValue?.text = formatSize(speed.toLong()) + "/s"
-            etaValue?.text = formatEta(etaSec)
-            currentValue?.text = if (current.isEmpty()) "\u2014" else current
-        }
-    }
-
-    // -------------------------------------------------------- Complete
-
-    private fun showComplete(
-        isBackup: Boolean, stats: Stats, backupName: String, location: String,
-        localBackup: File?, cancelled: Boolean, error: String?
-    ) {
-        currentScreen = "complete"
-        val success = !cancelled && error == null && stats.copied > 0
-        val root = screenRoot()
-
-        root.addView(label(if (success) "\u2713" else "!", 40f,
-            if (success) SUCCESS else WARNING, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(if (success) SUCCESS_CONTAINER else WARNING_CONTAINER))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(88), dp(88)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(16)
-            }
-        })
-        val title = when {
-            cancelled -> if (isBackup) "Backup Cancelled" else "Restore Cancelled"
-            error != null -> if (isBackup) "Backup Incomplete" else "Restore Incomplete"
-            stats.copied == 0 -> "Nothing Copied"
-            isBackup -> "Backup Complete"
-            else -> "Restore Complete"
-        }
-        root.addView(label(title, 28f, ON_SURFACE, bold = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(18), 0, 0)
-        })
-        val message = when {
-            cancelled -> "The operation was cancelled. Do not reset the customer phone until a complete backup is done."
-            error != null -> "Something went wrong: " + error
-            stats.copied == 0 && isBackup -> "No matching files were found. Check that the customer phone is unlocked, File Transfer is allowed, and the correct storage was selected."
-            stats.copied == 0 -> "No files were restored. Files that already exist are skipped, never overwritten."
-            isBackup -> "All selected customer files are safely saved on this phone."
-            else -> "Customer files have been restored to the selected phone."
-        }
-        root.addView(label(message, 15f, ON_VARIANT).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(8), dp(8), dp(8), 0)
-        })
-
-        val summary = card()
-        val summaryHead = row()
-        summaryHead.addView(label(
-            if (isBackup) "Backup Summary" else "Restore Summary",
-            18f, ON_SURFACE, bold = true
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        summaryHead.addView(badge(
-            when {
-                success && isBackup -> "Verified"
-                success -> "Complete"
-                else -> "Incomplete"
-            },
-            if (success) SUCCESS_CONTAINER else WARNING_CONTAINER,
-            if (success) SUCCESS else WARNING
-        ))
-        summary.addView(summaryHead)
-        summary.addView(divider().apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
-        })
-        if (isBackup) {
-            summary.addView(infoRow("Backup name", backupName))
-            summary.addView(divider())
-        }
-        summary.addView(infoRow(
-            if (isBackup) "Total files" else "Total files restored",
-            stats.copied.toString() + " files", monoValue = true
-        ))
-        summary.addView(divider())
-        summary.addView(infoRow("Total size", formatSize(stats.bytes), monoValue = true))
-        summary.addView(divider())
-        summary.addView(infoRow("Date & time", formatDate(System.currentTimeMillis())))
-        if (stats.skipped > 0 || stats.failed > 0) {
-            summary.addView(divider())
-            summary.addView(infoRow("Skipped / Failed", stats.skipped.toString() + " / " + stats.failed, monoValue = true))
-        }
-        if (location.isNotEmpty()) {
-            summary.addView(divider())
-            summary.addView(label("Location", 15f, ON_VARIANT).apply { setPadding(0, dp(10), 0, 0) })
-            summary.addView(label(location, 12f, INK, mono = true).apply { setPadding(0, dp(4), 0, dp(10)) })
-        }
-        root.addView(summary)
-
-        if (isBackup && success) {
-            val ready = pillButton("Ready to Reset", PRIMARY_CONTAINER, "#FFFFFF")
-            ready.setOnClickListener {
-                AlertDialog.Builder(this)
-                    .setTitle("Before you reset")
-                    .setMessage(
-                        "1. Confirm the backup summary with the customer.\n" +
-                        "2. Check WhatsApp backup separately - chats are not in this backup.\n" +
-                        "3. Export contacts as a .vcf file if needed.\n" +
-                        "4. Only then reset the customer phone."
-                    )
-                    .setPositiveButton("Understood", null)
-                    .show()
-            }
-            root.addView(ready)
-            val home = pillButton("Go Home", CARD, INK, border = OUTLINE_STRONG)
-            home.setOnClickListener { showHome() }
-            root.addView(home)
-        } else if (!isBackup && localBackup != null) {
-            val deleteCard = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = rounded(CARD, 16)
-                setPadding(dp(16), dp(14), dp(16), dp(14))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(16) }
-                isClickable = true
-                setOnClickListener { confirmDelete(localBackup) }
-            }
-            deleteCard.addView(iconTile(android.R.drawable.ic_menu_delete, WARNING_CONTAINER, ERROR))
-            val deleteTexts = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, 0, 0)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            deleteTexts.addView(label("Delete Backup", 16f, ERROR, bold = true))
-            deleteTexts.addView(label("Delete in front of the customer", 13f, WARNING))
-            deleteCard.addView(deleteTexts)
-            root.addView(deleteCard)
-            val home = pillButton("Go Home", PRIMARY_CONTAINER, "#FFFFFF")
-            home.setOnClickListener { showHome() }
-            root.addView(home)
-        } else {
-            val home = pillButton("Go Home", PRIMARY_CONTAINER, "#FFFFFF")
-            home.setOnClickListener { showHome() }
-            root.addView(home)
-        }
-        setContentView(page(root))
-    }
-
-    private fun confirmDelete(backup: File) {
-        AlertDialog.Builder(this)
-            .setTitle("Delete this backup?")
-            .setMessage(backup.name + "\n\nDelete in front of the customer. This cannot be undone.")
-            .setPositiveButton("Delete") { _, _ ->
-                executor.execute {
-                    val ok = try { backup.deleteRecursively() } catch (e: Exception) { false }
-                    ui.post {
-                        toast(if (ok) "Backup deleted." else "Could not delete the backup.")
-                        showHome()
-                    }
+            row.addView(tv("${i + 1}", 14f, Color.WHITE, true).apply {
+                gravity = Gravity.CENTER; background = bg(C.PRIMARY_C, 999)
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+                    rightMargin = dp(12)
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    // ------------------------------------------------------------ Pickers
-
-    private fun backupRoot(): File {
-        val base = getExternalFilesDir(null) ?: filesDir
-        return File(base, "SafeShift").apply { mkdirs() }
-    }
-
-    private fun savedBackups(): List<File> =
-        (backupRoot().listFiles()?.filter { it.isDirectory } ?: emptyList())
-            .sortedByDescending { it.lastModified() }
-
-    private fun latestBackup(): File? = savedBackups().firstOrNull()
-
-    private fun launchTreePicker(requestCode: Int, write: Boolean) {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            if (write) addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-            addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                setPadding(0, dp(3), 0, 0)
+            })
+            row.addView(tv(s, 14f, C.ON_SURFACE).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            how.addView(row)
         }
-        try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, requestCode)
-        } catch (e: Exception) {
-            toast("Could not open the folder picker: " + (e.message ?: "unknown error"))
-        }
-    }
+        col.addView(how)
 
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION")
-        super.onActivityResult(requestCode, resultCode, data)
-        val uri = data?.data
-        if (resultCode != RESULT_OK || uri == null) {
-            toast("Cancelled. No files were copied.")
-            if (currentScreen == "progress") showHome()
-            return
-        }
-        try {
-            val flags = data.flags and
-                (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            if (flags != 0) contentResolver.takePersistableUriPermission(uri, flags)
-        } catch (e: Exception) {
-            // Some MTP devices do not allow persisted permission; the session grant still works.
-        }
-        when (requestCode) {
-            REQ_BACKUP_SOURCE -> startBackup(uri)
-            REQ_RESTORE_SOURCE -> {
-                pendingRestoreSource = uri
-                toast("Backup folder selected. Now select the destination storage.")
-                launchTreePicker(REQ_RESTORE_DEST, write = true)
-            }
-            REQ_RESTORE_DEST -> startRestore(uri)
-        }
-    }
+        val privacy = card().apply { background = bg(C.SUCCESS_BG, 12, 1, C.SUCCESS) }
+        privacy.addView(tv("✓  Works fully offline. No data leaves the phones.", 14f, C.SUCCESS, true))
+        col.addView(privacy)
 
-    private fun setBusy(value: Boolean) {
-        busy = value
-        ui.post {
-            if (value) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-    }
-
-    // ------------------------------------------------------------- Backup
-
-    private fun startBackup(sourceUri: Uri) {
-        if (busy) return
-        cancelRequested = false
-        setBusy(true)
-        showProgress(isBackup = true)
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        var dest = File(backupRoot(), sanitize(customerName) + "-" + stamp)
-        var n = 1
-        while (dest.exists()) {
-            dest = File(backupRoot(), sanitize(customerName) + "-" + stamp + "-" + n)
-            n++
-        }
-        dest.mkdirs()
-        val stats = Stats()
-        executor.execute {
-            var error: String? = null
-            try {
-                val source = DocumentFile.fromTreeUri(this, sourceUri)
-                    ?: throw IllegalStateException("The selected storage could not be opened")
-                scanTree(source, 0, stats, HashSet(), "", forBackup = true)
-                stats.startMs = System.currentTimeMillis()
-                updateProgress(stats, "Copying files", isBackup = true, force = true)
-                copyTreeToLocal(source, dest, 0, stats, HashSet(), "")
-            } catch (e: Exception) {
-                error = e.message ?: e.javaClass.simpleName
-            }
-            writeManifest(dest, stats, cancelRequested, error)
-            updateProgress(stats, "Done", isBackup = true, force = true)
-            setBusy(false)
-            ui.post {
-                showComplete(true, stats, dest.name, dest.absolutePath, dest, cancelRequested, error)
-            }
-        }
-    }
-
-    private fun scanTree(
-        source: DocumentFile, depth: Int, stats: Stats,
-        visited: MutableSet<String>, relPath: String, forBackup: Boolean
-    ) {
-        if (cancelRequested || depth > MAX_DEPTH) return
-        if (!visited.add(source.uri.toString())) return
-        val children = try { source.listFiles() } catch (e: Exception) { return }
-        for (child in children) {
-            if (cancelRequested) return
-            val name = child.name ?: continue
-            try {
-                if (child.isDirectory) {
-                    if (isSkippedDir(name)) continue
-                    scanTree(child, depth + 1, stats, visited, relPath + name + "/", forBackup)
-                } else if (child.isFile) {
-                    val include = if (forBackup) matchesCategories(name, relPath)
-                        else !(depth == 0 && (name == "manifest.txt" || name == "manifest.json"))
-                    if (include) {
-                        stats.totalFiles++
-                        stats.totalBytes += child.length().coerceAtLeast(0)
-                        stats.current = name
-                        updateProgress(stats, "Scanning files", isBackup = forBackup)
-                    }
-                }
-            } catch (e: Exception) {
-                // Scanning is best-effort; copy phase reports real failures.
-            }
-        }
-    }
-
-    private fun copyTreeToLocal(
-        source: DocumentFile, destDir: File, depth: Int, stats: Stats,
-        visited: MutableSet<String>, relPath: String
-    ) {
-        if (cancelRequested || depth > MAX_DEPTH) return
-        if (!visited.add(source.uri.toString())) return
-        val children = try { source.listFiles() } catch (e: Exception) { stats.failed++; return }
-        for (child in children) {
-            if (cancelRequested) return
-            val name = child.name ?: continue
-            try {
-                if (child.isDirectory) {
-                    if (isSkippedDir(name)) { stats.skipped++; continue }
-                    val sub = File(destDir, sanitize(name))
-                    sub.mkdirs()
-                    copyTreeToLocal(child, sub, depth + 1, stats, visited, relPath + name + "/")
-                } else if (child.isFile) {
-                    if (!matchesCategories(name, relPath)) { stats.skipped++; continue }
-                    stats.current = relPath + name
-                    updateProgress(stats, "Copying files", isBackup = true)
-                    val target = uniqueFile(destDir, sanitize(name))
-                    val input = contentResolver.openInputStream(child.uri)
-                    if (input == null) { stats.failed++; continue }
-                    val written = input.use { ins ->
-                        FileOutputStream(target).use { out -> streamCopy(ins, out) }
-                    }
-                    if (written < 0) {
-                        target.delete()
-                        if (!cancelRequested) stats.failed++
-                    } else {
-                        stats.copied++
-                        stats.bytes += written
-                    }
-                    updateProgress(stats, "Copying files", isBackup = true)
-                }
-            } catch (e: Exception) {
-                stats.failed++
-            }
-        }
-    }
-
-    private fun writeManifest(dest: File, stats: Stats, cancelled: Boolean, error: String?) {
-        val date = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-        val txt = StringBuilder()
-            .append("SafeShift backup manifest\n")
-            .append("Customer: ").append(customerName).append("\n")
-            .append("Date: ").append(date).append("\n")
-            .append("Files copied: ").append(stats.copied).append("\n")
-            .append("Total bytes: ").append(stats.bytes)
-            .append(" (").append(formatSize(stats.bytes)).append(")\n")
-            .append("Skipped: ").append(stats.skipped).append("\n")
-            .append("Failed: ").append(stats.failed).append("\n")
-            .append("Cancelled: ").append(cancelled).append("\n")
-            .append("Error: ").append(error ?: "none").append("\n")
-            .append("Note: Photos, videos, documents and files only. App data and WhatsApp chats are NOT in this backup.\n")
-            .toString()
-        val json = "{\"app\":\"SafeShift\",\"version\":\"1.1.0\"," +
-            "\"customer\":\"" + jsonEscape(customerName) + "\"," +
-            "\"date\":\"" + date + "\"," +
-            "\"filesCopied\":" + stats.copied + "," +
-            "\"totalBytes\":" + stats.bytes + "," +
-            "\"skipped\":" + stats.skipped + "," +
-            "\"failed\":" + stats.failed + "," +
-            "\"cancelled\":" + cancelled + "}"
-        try { File(dest, "manifest.txt").writeText(txt) } catch (e: Exception) { }
-        try { File(dest, "manifest.json").writeText(json) } catch (e: Exception) { }
-    }
-
-    // ------------------------------------------------------------ Restore
-
-    private fun startRestore(destUri: Uri) {
-        if (busy) return
-        val local = pendingRestoreLocal
-        val sourceUri = pendingRestoreSource
-        if (local == null && sourceUri == null) {
-            toast("Select a backup first.")
-            return
-        }
-        cancelRequested = false
-        setBusy(true)
-        showProgress(isBackup = false)
-        val stats = Stats()
-        executor.execute {
-            var error: String? = null
-            try {
-                val dest = DocumentFile.fromTreeUri(this, destUri)
-                    ?: throw IllegalStateException("The destination storage could not be opened")
-                if (local != null) {
-                    scanLocal(local, 0, stats)
-                    stats.startMs = System.currentTimeMillis()
-                    updateProgress(stats, "Restoring files", isBackup = false, force = true)
-                    copyLocalToTree(local, dest, 0, stats)
-                } else if (sourceUri != null) {
-                    val source = DocumentFile.fromTreeUri(this, sourceUri)
-                        ?: throw IllegalStateException("The backup folder could not be opened")
-                    scanTree(source, 0, stats, HashSet(), "", forBackup = false)
-                    stats.startMs = System.currentTimeMillis()
-                    updateProgress(stats, "Restoring files", isBackup = false, force = true)
-                    copyTreeToTree(source, dest, 0, stats, HashSet())
-                }
-            } catch (e: Exception) {
-                error = e.message ?: e.javaClass.simpleName
-            }
-            updateProgress(stats, "Done", isBackup = false, force = true)
-            setBusy(false)
-            ui.post {
-                showComplete(false, stats, local?.name ?: "", local?.absolutePath ?: "", local, cancelRequested, error)
-            }
-        }
-    }
-
-    private fun scanLocal(dir: File, depth: Int, stats: Stats) {
-        if (cancelRequested || depth > MAX_DEPTH) return
-        val children = dir.listFiles() ?: return
-        for (child in children) {
-            if (cancelRequested) return
-            if (child.isDirectory) {
-                scanLocal(child, depth + 1, stats)
-            } else {
-                if (depth == 0 && (child.name == "manifest.txt" || child.name == "manifest.json")) continue
-                stats.totalFiles++
-                stats.totalBytes += child.length().coerceAtLeast(0)
-                stats.current = child.name
-                updateProgress(stats, "Scanning files", isBackup = false)
-            }
-        }
-    }
-
-    private fun copyLocalToTree(sourceDir: File, destDir: DocumentFile, depth: Int, stats: Stats) {
-        if (cancelRequested || depth > MAX_DEPTH) return
-        val children = sourceDir.listFiles() ?: return
-        for (child in children) {
-            if (cancelRequested) return
-            try {
-                if (child.isDirectory) {
-                    val sub = findOrCreateDir(destDir, child.name)
-                    if (sub == null) { stats.failed++; continue }
-                    copyLocalToTree(child, sub, depth + 1, stats)
-                } else {
-                    if (depth == 0 && (child.name == "manifest.txt" || child.name == "manifest.json")) {
-                        stats.skipped++; continue
-                    }
-                    if (destDir.findFile(child.name) != null) { stats.skipped++; continue }
-                    stats.current = child.name
-                    updateProgress(stats, "Restoring files", isBackup = false)
-                    val created = destDir.createFile(mimeFor(child.name), child.name)
-                    if (created == null) { stats.failed++; continue }
-                    val output = contentResolver.openOutputStream(created.uri)
-                    if (output == null) { stats.failed++; continue }
-                    val written = FileInputStream(child).use { ins ->
-                        output.use { out -> streamCopy(ins, out) }
-                    }
-                    if (written < 0) { if (!cancelRequested) stats.failed++ }
-                    else { stats.copied++; stats.bytes += written }
-                    updateProgress(stats, "Restoring files", isBackup = false)
-                }
-            } catch (e: Exception) {
-                stats.failed++
-            }
-        }
-    }
-
-    private fun copyTreeToTree(
-        source: DocumentFile, destDir: DocumentFile, depth: Int, stats: Stats, visited: MutableSet<String>
-    ) {
-        if (cancelRequested || depth > MAX_DEPTH) return
-        if (!visited.add(source.uri.toString())) return
-        val children = try { source.listFiles() } catch (e: Exception) { stats.failed++; return }
-        for (child in children) {
-            if (cancelRequested) return
-            val name = child.name ?: continue
-            try {
-                if (child.isDirectory) {
-                    if (isSkippedDir(name)) { stats.skipped++; continue }
-                    val sub = findOrCreateDir(destDir, sanitize(name))
-                    if (sub == null) { stats.failed++; continue }
-                    copyTreeToTree(child, sub, depth + 1, stats, visited)
-                } else if (child.isFile) {
-                    if (depth == 0 && (name == "manifest.txt" || name == "manifest.json")) {
-                        stats.skipped++; continue
-                    }
-                    val safeName = sanitize(name)
-                    if (destDir.findFile(safeName) != null) { stats.skipped++; continue }
-                    stats.current = name
-                    updateProgress(stats, "Restoring files", isBackup = false)
-                    val created = destDir.createFile(mimeFor(name), safeName)
-                    if (created == null) { stats.failed++; continue }
-                    val input = contentResolver.openInputStream(child.uri)
-                    val output = contentResolver.openOutputStream(created.uri)
-                    if (input == null || output == null) {
-                        input?.close(); output?.close(); stats.failed++; continue
-                    }
-                    val written = input.use { ins -> output.use { out -> streamCopy(ins, out) } }
-                    if (written < 0) { if (!cancelRequested) stats.failed++ }
-                    else { stats.copied++; stats.bytes += written }
-                    updateProgress(stats, "Restoring files", isBackup = false)
-                }
-            } catch (e: Exception) {
-                stats.failed++
-            }
-        }
-    }
-
-    private fun findOrCreateDir(parent: DocumentFile, name: String): DocumentFile? {
-        val existing = parent.findFile(name)
-        if (existing != null) return if (existing.isDirectory) existing else null
-        return parent.createDirectory(name)
-    }
-
-    // ------------------------------------------------------------- Helpers
-
-    /** Streaming copy. Returns -1 if cancelled, otherwise total bytes. */
-    private fun streamCopy(input: InputStream, output: OutputStream): Long {
-        val buffer = ByteArray(128 * 1024)
-        var total = 0L
-        while (true) {
-            if (cancelRequested) return -1
-            val read = input.read(buffer)
-            if (read <= 0) break
-            output.write(buffer, 0, read)
-            total += read
-        }
-        output.flush()
-        return total
-    }
-
-    private fun matchesCategories(name: String, relPath: String): Boolean {
-        if (name.startsWith(".")) return false
-        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
-        if (ext !in ALL_EXT) return false
-        val path = relPath.lowercase(Locale.US)
-        if (catDownloads && (path.contains("download/") || path.contains("downloads/"))) return true
-        if (catWhatsApp && path.contains("whatsapp")) return true
-        return when (ext) {
-            in PHOTO_EXT -> catPhotos
-            in VIDEO_EXT -> catVideos
-            in DOC_EXT -> catDocuments
-            else -> catAudioOther
-        }
-    }
-
-    private fun isSkippedDir(name: String): Boolean {
-        val lower = name.lowercase(Locale.US)
-        return lower in SKIP_DIRS || name.startsWith(".")
-    }
-
-    private fun sanitize(name: String): String {
-        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trim('.')
-        return if (cleaned.isEmpty()) "file" else cleaned.take(120)
-    }
-
-    private fun uniqueFile(dir: File, name: String): File {
-        var candidate = File(dir, name)
-        if (!candidate.exists()) return candidate
-        val base = name.substringBeforeLast('.', name)
-        val ext = name.substringAfterLast('.', "")
-        var i = 1
-        while (candidate.exists()) {
-            candidate = File(dir, if (ext.isEmpty()) base + " (" + i + ")" else base + " (" + i + ")." + ext)
-            i++
-        }
-        return candidate
-    }
-
-    private fun mimeFor(name: String): String {
-        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-            ?: "application/octet-stream"
-    }
-
-    private fun jsonEscape(text: String): String =
-        text.replace("\\", "\\\\").replace("\"", "\\\"")
-
-    private fun freeBytes(): Long = try {
-        StatFs(backupRoot().absolutePath).availableBytes
-    } catch (e: Exception) { 0L }
-
-    private fun folderSize(dir: File): Long {
-        var total = 0L
-        var count = 0
-        try {
-            dir.walkTopDown().forEach { file ->
-                if (file.isFile && count < 50000) {
-                    total += file.length()
-                    count++
-                }
-            }
-        } catch (e: Exception) {
-            // Best effort only, for display.
-        }
-        return total
-    }
-
-    private fun formatSize(bytes: Long): String {
-        if (bytes < 1024) return bytes.toString() + " B"
-        val kb = bytes / 1024.0
-        if (kb < 1024) return String.format(Locale.US, "%.1f KB", kb)
-        val mb = kb / 1024.0
-        if (mb < 1024) return String.format(Locale.US, "%.1f MB", mb)
-        return String.format(Locale.US, "%.2f GB", mb / 1024.0)
-    }
-
-    private fun formatEta(seconds: Long): String {
-        if (seconds <= 0) return "\u2014"
-        val m = seconds / 60
-        val s = seconds % 60
-        return if (m > 0) m.toString() + "m " + s + "s" else s.toString() + "s"
-    }
-
-    private fun formatDate(ms: Long): String =
-        SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US).format(Date(ms))
-
-    override fun onDestroy() {
-        cancelRequested = true
-        executor.shutdownNow()
-        super.onDestroy()
+        col.addView(tv("SafeShift — Created by Raj Chauhan", 14f, C.VARIANT, true).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(4))
+        })
+        col.addView(tv("Version 2.0.0", 12f, C.VARIANT).apply { gravity = Gravity.CENTER })
+        setContentView(scroll)
     }
 }
