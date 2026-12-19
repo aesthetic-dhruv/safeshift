@@ -479,11 +479,11 @@ class MainActivity : Activity() {
         return cur
     }
 
-    private fun walk(dir: DocumentFile, onFile: (DocumentFile, String) -> Unit, rel: String = "") {
+    private fun walk(dir: DocumentFile, rel: String = "", onFile: (DocumentFile, String) -> Unit) {
         for (f in dir.listFiles()) {
             val name = f.name ?: continue
             val r = if (rel.isEmpty()) name else "$rel/$name"
-            if (f.isDirectory) walk(f, onFile, r) else onFile(f, r)
+            if (f.isDirectory) walk(f, r, onFile) else onFile(f, r)
         }
     }
 
