@@ -43,7 +43,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
 
-// SafeShift v2.0.0 — offline OTG phone-to-phone backup for repair shops.
+// SafeShift v2.0.1 — offline OTG phone-to-phone backup for repair shops.
 // Design: Cool Porcelain + Cobalt Sapphire (Raj's Stitch design v3).
 // All in-app text is professional English.
 
@@ -653,7 +653,7 @@ class MainActivity : Activity() {
                 }
 
                 val manifest = JSONObject().apply {
-                    put("app", "SafeShift"); put("version", "2.0.0")
+                    put("app", "SafeShift"); put("version", "2.0.1")
                     put("customer", customerName); put("device", sourceLabel)
                     put("date", SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date()))
                     put("files", doneFiles); put("size", doneBytes)
@@ -713,8 +713,8 @@ class MainActivity : Activity() {
     private fun scanThisPhoneApps(): List<AppEntry> {
         val pm = packageManager
         val result = mutableListOf<AppEntry>()
-        for (info in pm.getInstalledApplications(0)) {
-            val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+        val launcherPkgs = try { pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS).map { it.activityInfo.packageName }.toSet() } catch (e: Exception) { emptySet<String>() }; for (info in pm.getInstalledApplications(0)) {
+            val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0; if (isSystem && info.packageName !in launcherPkgs) continue
             val paths = mutableListOf<String>()
             info.sourceDir?.let { paths.add(it) }
             info.splitSourceDirs?.forEach { paths.add(it) }
@@ -873,7 +873,7 @@ class MainActivity : Activity() {
                     ?: throw IllegalStateException("Cannot create SafeShift-Apps folder")
 
                 val json = JSONObject().apply {
-                    put("app", "SafeShift"); put("version", "2.0.0")
+                    put("app", "SafeShift"); put("version", "2.0.1")
                     put("device", android.os.Build.MODEL ?: "Android phone")
                     put("date", SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date()))
                     put("total", apps.size); put("downloaded", downloaded)
@@ -1281,7 +1281,7 @@ class MainActivity : Activity() {
         col.addView(tv("SafeShift — Created by Raj Chauhan", 14f, C.VARIANT, true).apply {
             gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(4))
         })
-        col.addView(tv("Version 2.0.0", 12f, C.VARIANT).apply { gravity = Gravity.CENTER })
+        col.addView(tv("Version 2.0.1", 12f, C.VARIANT).apply { gravity = Gravity.CENTER })
         setContentView(scroll)
     }
 }
