@@ -58,7 +58,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s\n' \
-            'SafeShift v2.0.0 (com.raj.safeshift) - nightly build from main.' \
+            'SafeShift v2.0.1 (com.raj.safeshift) - nightly build from main.' \
             '' \
             'OTG backup. Restore after reset. Created by Raj Chauhan.' \
             '' \
