@@ -625,13 +625,13 @@ class MainActivity : Activity() {
                 val selected = categories.filter { it.checked }
                 val totalBytes = selected.sumOf { it.size }
                 val totalFiles = selected.sumOf { max(0, it.files) }
-                if (totalFiles == 0) throw IllegalStateException("No files were found on the selected source. Check that the customer phone is connected by OTG, File Transfer is selected on that phone, and you selected that phone - not Internal storage.")
+                if (totalFiles == 0L) throw IllegalStateException("No files were found on the selected source. Check that the customer phone is connected by OTG, File Transfer is selected on that phone, and you selected that phone - not Internal storage.")
                 val safeName = customerName.replace(Regex("[^A-Za-z0-9 _-]"), "").trim()
                     .ifEmpty { "Customer" }
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                 val dest = File(backupsDir(), "$safeName-$stamp").apply { mkdirs() }
 
-                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0L
+                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0LL
                 val start = System.currentTimeMillis()
                 var lastUi = 0L
 
@@ -943,7 +943,7 @@ class MainActivity : Activity() {
                 // Back up APKs of downloaded apps (base + splits) for restore install.
                 val userApps = apps.filter { !it.system }
                 val totalBytes = userApps.sumOf { it.size }
-                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0L
+                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0LL
                 val start = System.currentTimeMillis()
                 for (app in userApps) {
                     if (cancelled) throw InterruptedException()
@@ -1079,7 +1079,7 @@ class MainActivity : Activity() {
                     it.isFile && it.name != "safeshift-manifest.json"
                 }.toList()
                 val totalBytes = files.sumOf { it.length() }
-                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0L
+                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0LL
                 val start = System.currentTimeMillis()
                 var lastUi = 0L
                 for (f in files) {
