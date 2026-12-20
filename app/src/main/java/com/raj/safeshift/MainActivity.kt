@@ -1,6 +1,10 @@
 package com.raj.safeshift
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.IntentFilter
+import android.hardware.usb.UsbManager
+import android.os.storage.StorageManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -43,7 +47,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
 
-// SafeShift v2.0.1 — offline OTG phone-to-phone backup for repair shops.
+// SafeShift v2.1.0 — offline OTG phone-to-phone backup for repair shops.
 // Design: Cool Porcelain + Cobalt Sapphire (Raj's Stitch design v3).
 // All in-app text is professional English.
 
@@ -148,6 +152,16 @@ class MainActivity : Activity() {
 
     // Backup state
     private var customerName = ""
+    private var otgDeviceName: String? = null
+    private var removableVolumeName: String? = null
+    private var otgStatusView: TextView? = null
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshOtgStatus()
+            if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) toast("OTG device detected: " + (otgDeviceName ?: "USB device") + ". Select File Transfer on the customer phone, then select that phone as the source.")
+            if (intent?.action == UsbManager.ACTION_USB_DEVICE_DETACHED) toast("OTG device disconnected. Reconnect the customer phone and select File Transfer.")
+        }
+    }
     private var sourceTree: DocumentFile? = null
     private var sourceLabel = "Not selected"
     private val categories = mutableListOf(
@@ -174,20 +188,35 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val usbFilter = IntentFilter().apply { addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED) }
+        try { if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(usbReceiver, usbFilter, Context.RECEIVER_EXPORTED) else registerReceiver(usbReceiver, usbFilter) } catch (e: Exception) {}
+        refreshOtgStatus()
         instance = this
         showHome()
     }
 
-    override fun onDestroy() { if (instance == this) instance = null; super.onDestroy() }
+    override fun onDestroy() { try { unregisterReceiver(usbReceiver) } catch (e: Exception) {}; if (instance == this) instance = null; super.onDestroy() }
 
     override fun onResume() {
         super.onResume()
+        refreshOtgStatus()
         if (awaitingStoreReturn) {
             awaitingStoreReturn = false
             installIndex++
             runInstallQueue()
         }
     }
+
+    // ---------- OTG detection ----------
+    private fun refreshOtgStatus() {
+        try { val usb = getSystemService(Context.USB_SERVICE) as? UsbManager; val dev = usb?.deviceList?.values?.firstOrNull(); otgDeviceName = dev?.let { it.productName ?: it.manufacturerName ?: it.deviceName } } catch (e: Exception) { otgDeviceName = null }
+        try { val sm = getSystemService(Context.STORAGE_SERVICE) as? StorageManager; val vol = sm?.storageVolumes?.firstOrNull { it.isRemovable }; removableVolumeName = vol?.getDescription(this); if (otgDeviceName == null && removableVolumeName != null) otgDeviceName = removableVolumeName } catch (e: Exception) {}
+        otgStatusView?.text = otgStatusText()
+    }
+    private fun otgStatusText(): String = if (otgDeviceName != null) "OTG device detected: " + otgDeviceName + "\nMake sure File Transfer is selected on the customer phone." else "No OTG device detected.\nConnect the customer phone by OTG cable and select File Transfer on that phone."
+    private fun isInternalStorage(uri: Uri): Boolean { return try { val docId = DocumentsContract.getTreeDocumentId(uri); uri.authority == "com.android.externalstorage.documents" && (docId == "primary" || docId.startsWith("primary:")) } catch (e: Exception) { false } }
+    private fun pickedLabel(uri: Uri): String { val name = try { DocumentFile.fromTreeUri(this, uri)?.name } catch (e: Exception) { null }; return name ?: otgDeviceName ?: "Selected device" }
+    private fun acceptTree(request: Int, uri: Uri) { try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (e: Exception) {}; val tree = DocumentFile.fromTreeUri(this, uri) ?: return; when (request) { REQ_SOURCE -> { sourceTree = tree; sourceLabel = pickedLabel(uri); categories.forEach { it.files = -1; it.size = 0 }; showCreateBackup() } REQ_TARGET -> { targetTree = tree; startRestore() } REQ_HELPER_FOLDER -> exportAppList(tree) } }
 
     // ---------- UI helpers ----------
 
@@ -320,13 +349,18 @@ class MainActivity : Activity() {
         srow.addView(tv("📱  Customer Phone", 16f, C.ON_SURFACE, true).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        val connected = sourceTree != null
+        refreshOtgStatus()
+        val connected = otgDeviceName != null
         srow.addView(
-            if (connected) badge("● OTG Connected", C.SUCCESS, C.SUCCESS_BG)
-            else badge("Not connected", C.WARNING, C.WARNING_BG)
+            if (connected) badge("● OTG device detected", C.SUCCESS, C.SUCCESS_BG)
+            else badge("No OTG device", C.WARNING, C.WARNING_BG)
         )
         status.addView(srow)
-        status.addView(rowLine("Customer phone", if (connected) sourceLabel else "Not selected"))
+        status.addView(rowLine("OTG device", otgDeviceName ?: "Not detected"))
+        status.addView(rowLine("Removable storage", removableVolumeName ?: "Not detected"))
+        status.addView(rowLine("Selected source", if (sourceTree != null) sourceLabel else "Not selected"))
+        val otgStatus = tv(otgStatusText(), 13f, if (connected) C.SUCCESS else C.WARNING); otgStatusView = otgStatus; status.addView(otgStatus)
+        status.addView(outlineBtn("Check OTG Connection Again") { refreshOtgStatus(); toast(otgStatusText()); showHome() })
         val (free, total) = freeSpace()
         status.addView(rowLine("Free space on this phone", "${fmtSize(free)} free"))
         status.addView(tv("${fmtSize(total - free)} used of ${fmtSize(total)} shop storage", 12f, C.VARIANT))
@@ -353,9 +387,10 @@ class MainActivity : Activity() {
     // ---------- Create Backup ----------
 
     private fun showCreateBackup() {
+        refreshOtgStatus()
         val (scroll, col) = screen()
         header(col, "Create Backup",
-            if (sourceTree != null) "$sourceLabel · OTG Ready" else "Connect customer phone with OTG"
+            if (sourceTree != null) "Selected source: " + sourceLabel else if (otgDeviceName != null) "OTG device detected: " + otgDeviceName else "No OTG device - connect customer phone and select File Transfer"
         ) { showHome() }
 
         col.addView(tv("Customer Name", 14f, C.VARIANT, true))
@@ -367,6 +402,10 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6); bottomMargin = dp(16) }
         }
         col.addView(nameInput)
+        val otgCard = card()
+        val otgStatus2 = tv(otgStatusText() + "\n\nWhen the file picker opens, select the customer phone by its name. Do not select Internal storage - that is this phone. If you only see this phone, tap the menu in the picker and choose the other device.", 13f, if (otgDeviceName != null) C.SUCCESS else C.WARNING); otgStatusView = otgStatus2; otgCard.addView(otgStatus2)
+        otgCard.addView(outlineBtn("Check OTG Connection Again") { customerName = nameInput.text.toString(); refreshOtgStatus(); toast(otgStatusText()); showCreateBackup() })
+        col.addView(otgCard)
 
         col.addView(outlineBtn("🔌  Select Customer Phone Storage") { pickTree(REQ_SOURCE) })
         col.addView(tv(
@@ -442,18 +481,26 @@ class MainActivity : Activity() {
     }
 
     private fun pickTree(request: Int) {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        refreshOtgStatus()
+        if ((request == REQ_SOURCE || request == REQ_TARGET) && otgDeviceName == null) toast("No OTG device detected. Connect the customer phone and select File Transfer on it. In the picker, select that phone - not Internal storage.")
+        var volumeIntent: Intent? = null
+        if ((request == REQ_SOURCE || request == REQ_TARGET) && android.os.Build.VERSION.SDK_INT >= 29) { try { val sm = getSystemService(Context.STORAGE_SERVICE) as? StorageManager; val vol = sm?.storageVolumes?.firstOrNull { it.isRemovable }; if (vol != null) volumeIntent = vol.createOpenDocumentTreeIntent() } catch (e: Exception) {} }
+        val intent = (volumeIntent ?: Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
-        startActivityForResult(intent, request)
+        try { startActivityForResult(intent, request) } catch (e: Exception) { toast("Could not open the file picker: " + e.message) }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
+        if ((requestCode == REQ_SOURCE || requestCode == REQ_TARGET) && isInternalStorage(uri)) {
+            AlertDialog.Builder(this).setTitle("Internal storage selected").setMessage("This looks like this phone's internal storage, not the customer phone connected by OTG.\n\nSelect the customer phone by its name in the picker. If it is not shown, reconnect the OTG cable and select File Transfer on the customer phone.").setPositiveButton("Select customer phone") { _, _ -> pickTree(requestCode) }.setNegativeButton("Cancel") { _, _ -> if (requestCode == REQ_SOURCE) showCreateBackup() else showRestore() }.setNeutralButton("Use this storage anyway") { _, _ -> acceptTree(requestCode, uri) }.show()
+            return
+        }
         try {
             contentResolver.takePersistableUriPermission(uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
@@ -462,7 +509,7 @@ class MainActivity : Activity() {
         when (requestCode) {
             REQ_SOURCE -> {
                 sourceTree = tree
-                sourceLabel = tree.name ?: "Customer phone"
+                sourceLabel = pickedLabel(uri)
                 categories.forEach { it.files = -1; it.size = 0 }
                 showCreateBackup()
             }
@@ -578,12 +625,13 @@ class MainActivity : Activity() {
                 val selected = categories.filter { it.checked }
                 val totalBytes = selected.sumOf { it.size }
                 val totalFiles = selected.sumOf { max(0, it.files) }
+                if (totalFiles == 0) throw IllegalStateException("No files were found on the selected source. Check that the customer phone is connected by OTG, File Transfer is selected on that phone, and you selected that phone - not Internal storage.")
                 val safeName = customerName.replace(Regex("[^A-Za-z0-9 _-]"), "").trim()
                     .ifEmpty { "Customer" }
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                 val dest = File(backupsDir(), "$safeName-$stamp").apply { mkdirs() }
 
-                var doneBytes = 0L; var doneFiles = 0L
+                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0L
                 val start = System.currentTimeMillis()
                 var lastUi = 0L
 
@@ -653,7 +701,7 @@ class MainActivity : Activity() {
                 }
 
                 val manifest = JSONObject().apply {
-                    put("app", "SafeShift"); put("version", "2.0.1")
+                    put("app", "SafeShift"); put("version", "2.1.0")
                     put("customer", customerName); put("device", sourceLabel)
                     put("date", SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date()))
                     put("files", doneFiles); put("size", doneBytes)
@@ -664,7 +712,7 @@ class MainActivity : Activity() {
             } catch (e: InterruptedException) {
                 runOnUiThread { toast("Backup cancelled"); showHome() }
             } catch (e: Exception) {
-                runOnUiThread { toast("Backup failed: ${e.message}"); showHome() }
+                runOnUiThread { AlertDialog.Builder(this).setTitle("Backup did not complete").setMessage((e.message ?: "Unknown error") + "\n\nCheck that the customer phone is connected by OTG, File Transfer is selected on that phone, and you selected that phone - not Internal storage.").setPositiveButton("Back to Create Backup") { _, _ -> showCreateBackup() }.setNegativeButton("Home") { _, _ -> showHome() }.show() }
             }
         }
     }
@@ -873,7 +921,7 @@ class MainActivity : Activity() {
                     ?: throw IllegalStateException("Cannot create SafeShift-Apps folder")
 
                 val json = JSONObject().apply {
-                    put("app", "SafeShift"); put("version", "2.0.1")
+                    put("app", "SafeShift"); put("version", "2.1.0")
                     put("device", android.os.Build.MODEL ?: "Android phone")
                     put("date", SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date()))
                     put("total", apps.size); put("downloaded", downloaded)
@@ -895,7 +943,7 @@ class MainActivity : Activity() {
                 // Back up APKs of downloaded apps (base + splits) for restore install.
                 val userApps = apps.filter { !it.system }
                 val totalBytes = userApps.sumOf { it.size }
-                var doneBytes = 0L; var doneFiles = 0L
+                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0L
                 val start = System.currentTimeMillis()
                 for (app in userApps) {
                     if (cancelled) throw InterruptedException()
@@ -1031,7 +1079,7 @@ class MainActivity : Activity() {
                     it.isFile && it.name != "safeshift-manifest.json"
                 }.toList()
                 val totalBytes = files.sumOf { it.length() }
-                var doneBytes = 0L; var doneFiles = 0L
+                var doneBytes = 0L; var doneFiles = 0; var failedFiles = 0L
                 val start = System.currentTimeMillis()
                 var lastUi = 0L
                 for (f in files) {
@@ -1254,7 +1302,7 @@ class MainActivity : Activity() {
             "Plug the USB-OTG adapter into this shop phone's charging port.",
             "Connect the customer's phone using a standard USB data cable.",
             "On the customer's phone, select \"File Transfer / MTP\" when prompted.",
-            "Confirm the green \"OTG Connected\" badge appears on the Home screen."
+            "Confirm the green \"OTG device detected\" badge appears on the Home screen."
         )
         steps.forEachIndexed { i, s ->
             val row = LinearLayout(this).apply {
@@ -1281,7 +1329,7 @@ class MainActivity : Activity() {
         col.addView(tv("SafeShift — Created by Raj Chauhan", 14f, C.VARIANT, true).apply {
             gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(4))
         })
-        col.addView(tv("Version 2.0.1", 12f, C.VARIANT).apply { gravity = Gravity.CENTER })
+        col.addView(tv("Version 2.1.0", 12f, C.VARIANT).apply { gravity = Gravity.CENTER })
         setContentView(scroll)
     }
 }
