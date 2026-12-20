@@ -662,7 +662,7 @@ class MainActivity : Activity() {
                             val out = File(dest, rel)
                             out.parentFile?.mkdirs()
                             progress(rel)
-                            contentResolver.openInputStream(f.uri)?.use { input ->
+                            val copiedStream = contentResolver.openInputStream(f.uri); if (copiedStream == null) failedFiles++; copiedStream?.use { input ->
                                 FileOutputStream(out).use { output ->
                                     val buf = ByteArray(64 * 1024)
                                     while (true) {
@@ -691,7 +691,7 @@ class MainActivity : Activity() {
                             val outDir = File(dest, "SafeShift-Apps").apply { mkdirs() }
                             val out = File(outDir, f.name ?: "SafeShift-Apps.json")
                             if (out.exists()) continue
-                            contentResolver.openInputStream(f.uri)?.use { input ->
+                            val copiedStream = contentResolver.openInputStream(f.uri); if (copiedStream == null) failedFiles++; copiedStream?.use { input ->
                                 FileOutputStream(out).use { input.copyTo(it) }
                             }
                             doneBytes += out.length(); doneFiles++
@@ -704,11 +704,11 @@ class MainActivity : Activity() {
                     put("app", "SafeShift"); put("version", "2.1.0")
                     put("customer", customerName); put("device", sourceLabel)
                     put("date", SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date()))
-                    put("files", doneFiles); put("size", doneBytes)
+                    put("files", doneFiles); put("failedFiles", failedFiles); put("size", doneBytes)
                     put("categories", JSONArray(selected.map { it.key }))
                 }
                 File(dest, "safeshift-manifest.json").writeText(manifest.toString(2))
-                runOnUiThread { showBackupComplete(dest, doneFiles, doneBytes) }
+                runOnUiThread { if (failedFiles > 0) toast("Backup finished with " + failedFiles + " file(s) that could not be copied. Check the OTG cable and File Transfer setting, then try again."); showBackupComplete(dest, doneFiles, doneBytes) }
             } catch (e: InterruptedException) {
                 runOnUiThread { toast("Backup cancelled"); showHome() }
             } catch (e: Exception) {
