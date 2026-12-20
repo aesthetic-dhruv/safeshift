@@ -9,6 +9,7 @@
     <!-- Lets restore open the system install confirmation for backed-up APKs.
          Silent install is not possible without root / device-owner. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <!-- No internet permission: file access goes through the system folder
          picker (Storage Access Framework). Play Store opens via intent. -->
@@ -27,6 +28,10 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/device_filter" />
         </activity>
         <receiver
             android:name=".InstallReceiver"
